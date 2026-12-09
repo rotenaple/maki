@@ -16,4 +16,6 @@ RUN crontab /etc/cron.d/your_cron_job
 
 RUN touch /var/log/cron.log
 
-CMD ["cron", "-f"]
+RUN chmod +x /app/entrypoint.sh
+
+CMD ["/app/entrypoint.sh"]
