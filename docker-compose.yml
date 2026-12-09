@@ -2,15 +2,16 @@
 # Cloudflare Tunnel) on one host. This replaces the upstream compose file,
 # which assumed an external Caddy network and a bare trades.db file mount.
 #
-#   docker compose up -d bazaar        # API only (needs ./data/trades.db)
-#   docker compose --profile sync up -d  # API + NS polling cron
+#   docker compose up -d --build       # API + NS sync loop in one container
+#                                      # (entrypoint.sh runs cron/main.py in
+#                                      # the background every five minutes)
 services:
   bazaar:
     build:
       context: .
     restart: unless-stopped
     environment:
-      API_KEY: "${API_KEY:?set API_KEY (shared with bazaar-cron)}"
+      API_KEY: "${API_KEY:?set API_KEY}"
       PORT: "3333"
       TRADES_DB_PATH: /app/data/trades.db
       LOG_DIR: /app/data/logs
@@ -22,38 +23,22 @@ services:
       INTERNAL_API_SECRET: "${INTERNAL_API_SECRET:-}"
       DB_CACHE_KB: "${DB_CACHE_KB:-65536}"
       DB_MMAP_BYTES: "${DB_MMAP_BYTES:-268435456}"
-    volumes:
-      - ./data:/app/data
-    # Loopback only: external traffic arrives via the Cloudflare Tunnel
-    # route to http://bazaar:3333 on the Compose network.
-    ports:
-      - "127.0.0.1:${MAKI_PORT:-3333}:3333"
-    logging:
-      options:
-        max-size: "10m"
-        max-file: "3"
-
-  bazaar-cron:
-    profiles: ["sync"]
-    build:
-      context: ./cron
-    restart: unless-stopped
-    environment:
-      API_KEY: "${API_KEY:?set API_KEY (shared with bazaar)}"
-      MAKI_BASE_URL: http://bazaar:3333
+      # Sync loop (same container): talks to itself over loopback.
+      MAKI_BASE_URL: http://127.0.0.1:3333
+      CARDIDS_DB_PATH: /app/data/cardids.db
+      LOG_FILE: /app/data/logs/cron-app.log
       # ns-cas ticket coordination for NS polling; empty = direct calls
       # with the cron's own header-based pacing.
       CAS_URL: "${CAS_URL:-}"
       CAS_APPLIANCE_ID: "${CAS_APPLIANCE_ID:-maki}"
       CAS_PRIORITY_CLASS: "${CAS_PRIORITY_CLASS:-P3_LOW}"
       WEBHOOK: "${WEBHOOK:-}"
-      LOG_FILE: /app/logs/cron-app.log
     volumes:
-      - ./data/cardids.db:/app/cardids.db
-      - ./data/logs:/app/logs
-    depends_on:
-      bazaar:
-        condition: service_healthy
+      - ./data:/app/data
+    # Loopback only: external traffic arrives via the Cloudflare Tunnel
+    # route to http://bazaar:3333 on the Compose network.
+    ports:
+      - "127.0.0.1:${MAKI_PORT:-3333}:3333"
     logging:
       options:
         max-size: "10m"

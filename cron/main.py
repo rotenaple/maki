@@ -105,7 +105,7 @@ else:
     notify(f"Bazaar failed to get sincetime - {response.status_code} - {response.reason}!")
     sys.exit("Exiting script due to failure to retrieve sincetime.")
 
-db_path = '/app/cardids.db'
+db_path = os.getenv('CARDIDS_DB_PATH', '/app/cardids.db')
 
 def getLatestTradesIteratively():
     cards_con = sqlite3.connect(db_path)
