@@ -1,15 +1,52 @@
+# Deployment stack for running maki alongside flag-classifier (Docker +
+# Cloudflare Tunnel) on one host. This replaces the upstream compose file,
+# which assumed an external Caddy network and a bare trades.db file mount.
+#
+#   docker compose up -d bazaar        # API only (needs ./data/trades.db)
+#   docker compose --profile sync up -d  # API + NS polling cron
 services:
   bazaar:
     build:
       context: .
-    container_name: bazaar
+    restart: unless-stopped
+    environment:
+      API_KEY: "${API_KEY:?set API_KEY (shared with bazaar-cron)}"
+      PORT: "3333"
+      TRADES_DB_PATH: /app/data/trades.db
+      LOG_DIR: /app/data/logs
+      # 1 = Cloudflare Tunnel -> cloudflared -> maki (direct hostname route).
+      # Set 2 when requests also pass through an internal Caddy first.
+      TRUST_PROXY_HOPS: "${TRUST_PROXY_HOPS:-1}"
+      DB_CACHE_KB: "${DB_CACHE_KB:-65536}"
+      DB_MMAP_BYTES: "${DB_MMAP_BYTES:-268435456}"
     volumes:
-      - ./trades.db:/app/trades.db
-      - ./app.log:/app/app.log
-      - ./error.log:/app/error.log
-    restart: always
-    networks:
-      - caddy
-networks:
-  caddy:
-    external: true
+      - ./data:/app/data
+    # Loopback only: external traffic arrives via the Cloudflare Tunnel
+    # route to http://bazaar:3333 on the Compose network.
+    ports:
+      - "127.0.0.1:${MAKI_PORT:-3333}:3333"
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  bazaar-cron:
+    profiles: ["sync"]
+    build:
+      context: ./cron
+    restart: unless-stopped
+    environment:
+      API_KEY: "${API_KEY:?set API_KEY (shared with bazaar)}"
+      MAKI_BASE_URL: http://bazaar:3333
+      WEBHOOK: "${WEBHOOK:-}"
+      LOG_FILE: /app/logs/cron-app.log
+    volumes:
+      - ./data/cardids.db:/app/cardids.db
+      - ./data/logs:/app/logs
+    depends_on:
+      bazaar:
+        condition: service_healthy
+    logging:
+      options:
+        max-size: "10m"
+        max-file: "3"

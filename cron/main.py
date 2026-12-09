@@ -11,16 +11,27 @@ import sqlite3
 
 load_dotenv()
 
-logging.basicConfig(filename='app.log', level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logging.basicConfig(filename=os.getenv('LOG_FILE', 'app.log'), level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
 api_key = os.getenv('API_KEY')
 webhook = os.getenv('WEBHOOK')
+# Self-hosted deployments talk to their own maki instance over the
+# container network instead of maki.kractero.com.
+base_url = os.getenv('MAKI_BASE_URL', 'https://maki.kractero.com').rstrip('/')
+
+def notify(message):
+    if webhook:
+        requests.post(
+            webhook,
+            json={"content": message},
+            headers={"Accept": "application/json", "Content-Type": "application/json"}
+        )
 
 headers = {
     "x-api-key": api_key
 }
 
-response = requests.get("https://maki.kractero.com/api/latest-timestamp", headers=headers)
+response = requests.get(f"{base_url}/api/latest-timestamp", headers=headers)
 
 if response.status_code == 200:
     data = response.json()
@@ -28,11 +39,7 @@ if response.status_code == 200:
     logging.info(f"Sincetime retrieved successfully: {sincetime}")
 else:
     logging.error(f"Failed to get sincetime: {response.status_code} - {response.reason}")
-    response = requests.post(
-        webhook,
-        json={"content": f"Bazaar failed to get sincetime - {response.status_code} - {response.reason}!"},
-        headers={"Accept": "application/json", "Content-Type": "application/json"}
-    )
+    notify(f"Bazaar failed to get sincetime - {response.status_code} - {response.reason}!")
     sys.exit("Exiting script due to failure to retrieve sincetime.")
 
 db_path = '/app/cardids.db'
@@ -56,11 +63,7 @@ def getLatestTradesIteratively():
 
         if response.status_code not in (200, 429):
             logging.error(f"NS returned {response.status_code}")
-            requests.post(
-                webhook, 
-                json={"content": f"Bazaar NS fetch failed - {response.status_code}"},
-                headers={"Accept": "application/json", "Content-Type": "application/json"}
-            )
+            notify(f"Bazaar NS fetch failed - {response.status_code}")
             sys.exit("Exiting script due to NationStates response error.")
         
         if response.status_code == 429:
@@ -92,11 +95,14 @@ def getLatestTradesIteratively():
             season = trade_elem.find('SEASON').text
             seller = trade_elem.find('SELLER').text
             ts = trade_elem.find('TIMESTAMP').text
-            cards_cur.execute("SELECT name FROM cards WHERE id = ?", (card_id,))
-
-            name = cards_cur.fetchone()
-            if name:
-                name = name[0]
+            # cardids.db is a local seed file; if it (or its table) is
+            # missing, record trades with a null name instead of dying.
+            try:
+                cards_cur.execute("SELECT name FROM cards WHERE id = ?", (card_id,))
+                found = cards_cur.fetchone()
+            except sqlite3.Error:
+                found = None
+            name = found[0] if found else None
 
             entry = {
                 "buyer": buyer,
@@ -119,7 +125,7 @@ def getLatestTradesIteratively():
             chunk = data[i:i + 1000]
             batch_num += 1
             resp = requests.post(
-                "https://maki.kractero.com/api/insert",
+                f"{base_url}/api/insert",
                 data=json.dumps({"trades": chunk}).encode('utf-8'),
                 headers=insert_headers
             )
@@ -127,11 +133,7 @@ def getLatestTradesIteratively():
                 logging.info(f"Trades inserted successfully (batch {batch_num}).")
             else:
                 logging.error(f"Failed to insert trades: {resp.status_code} - {resp.reason}")
-                requests.post(
-                    webhook,
-                    json={"content": f"Bazaar failed to insert trades - {resp.status_code} - {resp.reason}!"},
-                    headers={"Accept": "application/json", "Content-Type": "application/json"}
-                )
+                notify(f"Bazaar failed to insert trades - {resp.status_code} - {resp.reason}!")
                 sys.exit("Exiting script due to failed trade insertion.")
 
         timestamp = trades[-1].find('TIMESTAMP').text

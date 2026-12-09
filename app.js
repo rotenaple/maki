@@ -16,9 +16,21 @@ import { statSync } from 'fs'
 
 const port = process.env.PORT || 3000
 
-const db = new Database('trades.db')
+// Deployment branches may point the database at a mounted data directory
+// instead of the working directory. Unset keeps the original behaviour.
+const db = new Database(process.env.TRADES_DB_PATH || 'trades.db')
 db.pragma('journal_mode = WAL')
 db.pragma('synchronous = NORMAL')
+// Optional cache tuning for hosts serving the full database from disk;
+// unset keeps SQLite's small defaults.
+const cacheKb = parseInt(process.env.DB_CACHE_KB, 10)
+if (Number.isFinite(cacheKb) && cacheKb > 0) {
+  db.pragma(`cache_size = -${cacheKb}`)
+}
+const mmapBytes = parseInt(process.env.DB_MMAP_BYTES, 10)
+if (Number.isFinite(mmapBytes) && mmapBytes > 0) {
+  db.pragma(`mmap_size = ${mmapBytes}`)
+}
 
 db.exec(`
   CREATE INDEX IF NOT EXISTS idx_trades_buyer ON trades (buyer COLLATE NOCASE, timestamp);
@@ -28,6 +40,9 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_trades_category ON trades (category COLLATE NOCASE);
   CREATE INDEX IF NOT EXISTS idx_trades_season ON trades (season);
   CREATE INDEX IF NOT EXISTS idx_trades_price ON trades (price);
+  CREATE INDEX IF NOT EXISTS idx_trades_card_timestamp ON trades (card_id, timestamp);
+  CREATE INDEX IF NOT EXISTS idx_trades_category_timestamp ON trades (category COLLATE NOCASE, timestamp);
+  CREATE INDEX IF NOT EXISTS idx_trades_season_timestamp ON trades (season, timestamp);
 `)
 
 const stmts = {
@@ -49,7 +64,12 @@ const knownPriceCents = new Set(
 )
 
 const app = express()
-app.set('trust proxy', 1)
+// Number of proxies between clients and this process. 1 covers the usual
+// Cloudflare Tunnel -> cloudflared -> maki path; a deployment that also
+// reverse-proxies through an internal Caddy should set 2 (or have Caddy
+// overwrite X-Forwarded-For with CF-Connecting-IP and keep 1).
+const trustProxyHops = parseInt(process.env.TRUST_PROXY_HOPS || '1', 10)
+app.set('trust proxy', Number.isFinite(trustProxyHops) ? trustProxyHops : 1)
 
 const limiter = rateLimit({
   windowMs: 30 * 1000,
@@ -368,7 +388,7 @@ const downloadLimiter = rateLimit({
 })
 
 app.get('/api/download/db', downloadLimiter, (req, res, message) => {
-  const filePath = join(__dirname, 'trades.db')
+  const filePath = process.env.TRADES_DB_PATH || join(__dirname, 'trades.db')
   if (message.destroyed) {
     logger.info('User aborted download request for db')
     return
