@@ -38,6 +38,11 @@ services:
     environment:
       API_KEY: "${API_KEY:?set API_KEY (shared with bazaar)}"
       MAKI_BASE_URL: http://bazaar:3333
+      # ns-cas ticket coordination for NS polling; empty = direct calls
+      # with the cron's own header-based pacing.
+      CAS_URL: "${CAS_URL:-}"
+      CAS_APPLIANCE_ID: "${CAS_APPLIANCE_ID:-maki}"
+      CAS_PRIORITY_CLASS: "${CAS_PRIORITY_CLASS:-P3_LOW}"
       WEBHOOK: "${WEBHOOK:-}"
       LOG_FILE: /app/logs/cron-app.log
     volumes:
