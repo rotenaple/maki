@@ -43,6 +43,7 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_trades_card_timestamp ON trades (card_id, timestamp);
   CREATE INDEX IF NOT EXISTS idx_trades_category_timestamp ON trades (category COLLATE NOCASE, timestamp);
   CREATE INDEX IF NOT EXISTS idx_trades_season_timestamp ON trades (season, timestamp);
+  CREATE INDEX IF NOT EXISTS idx_trades_price_timestamp ON trades (price, timestamp);
 `)
 
 const stmts = {
