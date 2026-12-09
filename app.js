@@ -198,20 +198,37 @@ const tradesLimiter = rateLimit({
   message: { error: 'Rate limit exceeded', status: 429 },
 })
 
-// Build the trades array as JSON inside SQLite (jsonb aggregation),
-// which avoids materializing every row as a JS object just to stringify it.
-function tradesJsonArray(innerSql, params) {
-  const row = db.prepare(`
-    SELECT json_group_array(jsonb(j)) AS j
-    FROM (SELECT json_object('buyer', buyer, 'seller', seller, 'card_id', card_id, 'category', category, 'price', price, 'season', season, 'timestamp', timestamp, 'card_name', card_name) AS j FROM (${innerSql}))
-  `).get(...params)
-  return row.j
+// Serialize trades in chunks from a single cursor, yielding to the event
+// loop between chunks so a large fetch doesn't stall everything else
+// while it is assembled. The assembled body is byte-identical to
+// JSON.stringify of the row objects.
+const TRADE_COLUMNS = 'buyer, seller, card_id, category, price, season, timestamp, card_name'
+const SAFE_STRING = /^[^"\\\u0000-\u001f]*$/
+const jsonString = v => (v === null || v === undefined ? 'null' : SAFE_STRING.test(v) ? '"' + v + '"' : JSON.stringify(v))
+const jsonNumber = v => (v === null || v === undefined || !Number.isFinite(v) ? 'null' : String(v))
+function tradeRowJson(r) {
+  return `{"buyer":${jsonString(r[0])},"seller":${jsonString(r[1])},"card_id":${jsonNumber(r[2])},"category":${jsonString(r[3])},"price":${jsonNumber(r[4])},"season":${jsonNumber(r[5])},"timestamp":${jsonNumber(r[6])},"card_name":${jsonString(r[7])}}`
+}
+async function tradesJsonParts(innerSql, params) {
+  const parts = []
+  let chunk = []
+  let first = true
+  for (const row of db.prepare(innerSql).raw(true).iterate(...params)) {
+    chunk.push((first ? '' : ',') + tradeRowJson(row))
+    first = false
+    if (chunk.length >= 1000) {
+      parts.push(chunk.join(''))
+      chunk = []
+      await new Promise(resolve => setImmediate(resolve))
+    }
+  }
+  if (chunk.length) parts.push(chunk.join(''))
+  return parts
 }
 
 app.get('/api/trades', tradesLimiter, async (req, res) => {
   try {
     const sqlQuery = parse(req.query, 1000, undefined, undefined, knownPriceCents)
-    const tradesArray = tradesJsonArray(sqlQuery[0], sqlQuery[1])
     const newestRecord = stmts.newestRecord.get()
     const tot =
       Object.keys(req.query).filter(key => validParameters.includes(key)).length > 0
@@ -226,10 +243,12 @@ app.get('/api/trades', tradesLimiter, async (req, res) => {
       },
       'Trades hit'
     )
+    const innerSql = sqlQuery[0].replace('SELECT *', `SELECT ${TRADE_COLUMNS}`)
+    const parts = await tradesJsonParts(innerSql, sqlQuery[1])
     const envelope =
       tot === undefined
-        ? `{"trades":${tradesArray},"last_updated":${newestRecord.last_updated}}`
-        : `{"count":${tot},"trades":${tradesArray},"last_updated":${newestRecord.last_updated}}`
+        ? `{"trades":[${parts.join('')}],"last_updated":${newestRecord.last_updated}}`
+        : `{"count":${tot},"trades":[${parts.join('')}],"last_updated":${newestRecord.last_updated}}`
     return res.set('Content-Type', 'application/json; charset=utf-8').send(envelope)
   } catch (error) {
     logger.error(
