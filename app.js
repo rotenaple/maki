@@ -311,6 +311,85 @@ app.get('/api/trades-wrapped', wrappedLimiter, async (req, res) => {
   }
 })
 
+const JUNK_PRICES = { c: 0.01, u: 0.05, r: 0.1, ur: 0.2, e: 0.5, l: 1 }
+
+function medianOf(values) {
+  const sorted = [...values].sort((a, b) => a - b)
+  const mid = sorted.length >> 1
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2
+}
+
+function roundMarketValue(value) {
+  return value >= 10 ? Math.round(value) : Math.round(value * 20) / 20
+}
+
+// NationStates market value for a card: median price of the most recent
+// paid trade from each of the latest 24 directional (seller, buyer)
+// pairs, gifts and self-trades excluded. Below 12 pairs NS shows a
+// rarity junk price instead of a median.
+app.get('/api/card-mv', tradesLimiter, async (req, res) => {
+  try {
+    const cardid = Number(req.query.cardid)
+    if (!Number.isInteger(cardid)) {
+      return res.status(400).json({ error: 'Invalid parameter cardid' })
+    }
+    let season = null
+    if (req.query.season !== undefined) {
+      season = Number(req.query.season)
+      if (!Number.isInteger(season)) {
+        return res.status(400).json({ error: 'Invalid parameter season' })
+      }
+    }
+    const seasonCond = season === null ? '' : 'AND season = ?'
+    const params = season === null ? [cardid] : [cardid, season]
+    const pairs = db
+      .prepare(`
+        WITH latest AS (
+          SELECT buyer, seller, price, timestamp, rowid AS rid,
+            ROW_NUMBER() OVER (
+              PARTITION BY LOWER(seller), LOWER(buyer),
+                CASE WHEN buyer IS NULL OR seller IS NULL OR buyer = '' OR seller = '' THEN rowid END
+              ORDER BY timestamp DESC, rowid DESC
+            ) AS rn
+          FROM trades
+          WHERE card_id = ? ${seasonCond}
+            AND price > 0
+            AND NOT (buyer IS NOT NULL AND seller IS NOT NULL AND LOWER(buyer) = LOWER(seller))
+        )
+        SELECT buyer, seller, price, timestamp FROM latest
+        WHERE rn = 1
+        ORDER BY timestamp DESC, rid DESC
+        LIMIT 24
+      `)
+      .all(...params)
+    const catRow = db
+      .prepare(`SELECT category FROM trades WHERE card_id = ? ${seasonCond} ORDER BY timestamp DESC LIMIT 1`)
+      .get(...params)
+    const junkPrice = JUNK_PRICES[String(catRow?.category ?? 'c').toLowerCase()] ?? JUNK_PRICES.c
+    const median = pairs.length ? medianOf(pairs.map(p => p.price)) : null
+    const junkApplied = pairs.length < 12
+    logger.info(
+      { type: 'api', route: 'card-mv', cardid, season, origin: 'api' },
+      'Card MV hit'
+    )
+    return res.json({
+      cardid,
+      season,
+      mv: junkApplied ? junkPrice : roundMarketValue(median),
+      median_price: median,
+      junk_price_applied: junkApplied,
+      sample_size: pairs.length,
+      pairs,
+    })
+  } catch (error) {
+    logger.error(
+      { type: 'api', params: req.query, error: error.message, origin: 'api' },
+      `An error occured on the /card-mv route`
+    )
+    return res.status(500).json({ error: error.message })
+  }
+})
+
 const dailyLimiter = rateLimit({
   windowMs: 24 * 60 * 60 * 1000,
   max: 2,
