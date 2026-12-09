@@ -198,10 +198,20 @@ const tradesLimiter = rateLimit({
   message: { error: 'Rate limit exceeded', status: 429 },
 })
 
+// Build the trades array as JSON inside SQLite (jsonb aggregation),
+// which avoids materializing every row as a JS object just to stringify it.
+function tradesJsonArray(innerSql, params) {
+  const row = db.prepare(`
+    SELECT json_group_array(jsonb(j)) AS j
+    FROM (SELECT json_object('buyer', buyer, 'seller', seller, 'card_id', card_id, 'category', category, 'price', price, 'season', season, 'timestamp', timestamp, 'card_name', card_name) AS j FROM (${innerSql}))
+  `).get(...params)
+  return row.j
+}
+
 app.get('/api/trades', tradesLimiter, async (req, res) => {
   try {
     const sqlQuery = parse(req.query, 1000, undefined, undefined, knownPriceCents)
-    const data = db.prepare(sqlQuery[0]).all(...sqlQuery[1])
+    const tradesArray = tradesJsonArray(sqlQuery[0], sqlQuery[1])
     const newestRecord = stmts.newestRecord.get()
     const tot =
       Object.keys(req.query).filter(key => validParameters.includes(key)).length > 0
@@ -216,7 +226,11 @@ app.get('/api/trades', tradesLimiter, async (req, res) => {
       },
       'Trades hit'
     )
-    return res.json({ count: tot, trades: data, last_updated: newestRecord.last_updated })
+    const envelope =
+      tot === undefined
+        ? `{"trades":${tradesArray},"last_updated":${newestRecord.last_updated}}`
+        : `{"count":${tot},"trades":${tradesArray},"last_updated":${newestRecord.last_updated}}`
+    return res.set('Content-Type', 'application/json; charset=utf-8').send(envelope)
   } catch (error) {
     logger.error(
       {
