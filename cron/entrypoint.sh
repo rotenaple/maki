@@ -1,9 +1,10 @@
 #!/bin/sh
 set -eu
-# System cron does not pass the container environment to jobs, and
-# variable assignments in a cron.d file only apply to jobs in that same
-# file. Prepend the container's variables to the sync job's own file
-# (generated from the image's your_cron_job) so the job inherits them.
+# System cron does not pass the container environment to jobs, so the
+# sync's variables must be assigned inside the crontab that runs it.
+# Install assignments + job as root's user crontab (replacing the one
+# baked into the image from /etc/cron.d/your_cron_job, which has no
+# assignments -- and /etc/cron.d entries would also need a user field).
 tmp=$(mktemp)
 {
   printf 'API_KEY=%s\n' "${API_KEY:-}"
@@ -12,7 +13,6 @@ tmp=$(mktemp)
   printf 'LOG_FILE=%s\n' "${LOG_FILE:-}"
   cat /etc/cron.d/your_cron_job
 } > "$tmp"
-mv "$tmp" /etc/cron.d/maki-sync
-rm -f /etc/cron.d/your_cron_job
-chmod 644 /etc/cron.d/maki-sync
+crontab "$tmp"
+rm -f "$tmp" /etc/cron.d/your_cron_job
 exec cron -f
