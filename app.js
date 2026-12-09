@@ -72,9 +72,16 @@ const app = express()
 const trustProxyHops = parseInt(process.env.TRUST_PROXY_HOPS || '1', 10)
 app.set('trust proxy', Number.isFinite(trustProxyHops) ? trustProxyHops : 1)
 
+// Trusted server-side callers on the same host (e.g. flag-classifier
+// reading via the container network) skip the public limits when they
+// present the shared secret. Unset secret disables the bypass.
+const internalBypass = req =>
+  !!process.env.INTERNAL_API_SECRET && req.headers['x-internal-secret'] === process.env.INTERNAL_API_SECRET
+
 const limiter = rateLimit({
   windowMs: 30 * 1000,
   max: 50,
+  skip: internalBypass,
   message: { error: 'Rate limit exceeded', status: 429 },
 })
 
@@ -187,6 +194,7 @@ app.get('/api/trades-paginated', limiter, async (req, res) => {
 const tradesLimiter = rateLimit({
   windowMs: 30 * 1000,
   max: 30,
+  skip: internalBypass,
   message: { error: 'Rate limit exceeded', status: 429 },
 })
 
@@ -227,6 +235,7 @@ app.get('/api/trades', tradesLimiter, async (req, res) => {
 const wrappedLimiter = rateLimit({
   windowMs: 60 * 1000,
   max: 5,
+  skip: internalBypass,
   message: { error: 'Rate limit exceeded', status: 429 },
 })
 
@@ -393,6 +402,7 @@ app.get('/api/card-mv', tradesLimiter, async (req, res) => {
 const dailyLimiter = rateLimit({
   windowMs: 24 * 60 * 60 * 1000,
   max: 2,
+  skip: internalBypass,
   message: { error: 'Daily limit exceeded', status: 429 },
 })
 
@@ -464,6 +474,7 @@ app.get('/api/health', async (req, res) => {
 const downloadLimiter = rateLimit({
   windowMs: 24 * 60 * 60 * 1000,
   max: 1,
+  skip: internalBypass,
   message: { error: 'Daily limit exceeded', status: 429 },
 })
 

@@ -17,6 +17,9 @@ services:
       # 1 = Cloudflare Tunnel -> cloudflared -> maki (direct hostname route).
       # Set 2 when requests also pass through an internal Caddy first.
       TRUST_PROXY_HOPS: "${TRUST_PROXY_HOPS:-1}"
+      # Trusted server-side callers presenting this secret (x-internal-secret
+      # header) skip the public rate limits. Empty disables the bypass.
+      INTERNAL_API_SECRET: "${INTERNAL_API_SECRET:-}"
       DB_CACHE_KB: "${DB_CACHE_KB:-65536}"
       DB_MMAP_BYTES: "${DB_MMAP_BYTES:-268435456}"
     volumes:
