@@ -53,7 +53,7 @@ def getLatestTradesIteratively():
 
     while True:
         url = f"https://www.nationstates.net/cgi-bin/api.cgi?q=cards+trades;limit=1000;beforetime={timestamp};sincetime={sincetime}"
-        ns_headers = {"User-Agent": "Kractero using Bazaar rate limiting testing by Kractero"}
+        ns_headers = {"User-Agent": "maki by kractero modified rotenaplistan usedby rotenaplistan"}
 
         response = requests.get(url, headers=ns_headers)
 
