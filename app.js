@@ -59,11 +59,16 @@ const stmts = {
     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
   `),
   insertRecord: db.prepare('INSERT INTO records (records, last_updated) VALUES (?, ?)'),
-  wrappedBuyCount: db.prepare(
-    `SELECT COUNT(*) as buyTot FROM trades WHERE buyer COLLATE NOCASE = ? AND timestamp BETWEEN ? AND ?`
+  // One GROUP BY category,season scan per side replaces the separate
+  // COUNT / category / season scans (three full party scans per side);
+  // the handler derives total + top category + top season from the
+  // <=24 groups and only falls back to the dedicated top queries
+  // below when the derived top is tied (see trades-wrapped handler).
+  wrappedGroupsBuy: db.prepare(
+    `SELECT category, season, COUNT(*) as count FROM trades WHERE buyer COLLATE NOCASE = ? AND timestamp BETWEEN ? AND ? GROUP BY category, season`
   ),
-  wrappedSellCount: db.prepare(
-    `SELECT COUNT(*) as sellTot FROM trades WHERE seller COLLATE NOCASE = ? AND timestamp BETWEEN ? AND ?`
+  wrappedGroupsSell: db.prepare(
+    `SELECT category, season, COUNT(*) as count FROM trades WHERE seller COLLATE NOCASE = ? AND timestamp BETWEEN ? AND ? GROUP BY category, season`
   ),
   wrappedEarliestBuy: db.prepare(
     `SELECT * FROM trades WHERE buyer COLLATE NOCASE = ? AND timestamp BETWEEN ? AND ? ORDER BY timestamp ASC LIMIT 1`
@@ -390,6 +395,129 @@ function deepSeekPage(limit, offset) {
   )
 }
 
+// Result cache for tradestotal shapes the materialized counters do
+// not cover (price=, ranges, season+price, ...), keyed by the SQL,
+// its binds, and trade_meta.cnt. The insert triggers bump cnt on
+// every trades INSERT (via /api/insert or any other connection), so
+// a cached count is reused only while the table is insert-quiescent
+// and is recomputed on the first request after any insert. External
+// UPDATEs/DELETEs do not move cnt -- the same documented limitation
+// as the trade_counts fingerprint above. Bounded like stmtCache.
+const countResultCache = new Map()
+const stmtMetaCnt = db.prepare('SELECT cnt FROM trade_meta WHERE id = 1')
+function cachedCount(sqlQuery) {
+  const meta = stmtMetaCnt.get()
+  if (!meta) return prepareCached(sqlQuery[2]).get(...sqlQuery[1]).total_count
+  const key = meta.cnt + '|' + sqlQuery[2] + '|' + JSON.stringify(sqlQuery[1])
+  let tot = countResultCache.get(key)
+  if (tot === undefined) {
+    tot = prepareCached(sqlQuery[2]).get(...sqlQuery[1]).total_count
+    if (countResultCache.size >= 128) countResultCache.clear()
+    countResultCache.set(key, tot)
+  }
+  return tot
+}
+
+// Summarize wrapped GROUP BY category,season rows into a total and
+// the top category/season. Ties at the top are flagged: the ORDER BY
+// count DESC LIMIT 1 queries pick a sorter-dependent winner on ties
+// (measured: the last group in category/season order), which a
+// first-max scan here does not replicate, so the caller falls back
+// to those queries in the tied case only. With a unique maximum the
+// derived winner is necessarily the same row the queries return.
+function summarizeWrappedGroups(groups) {
+  let total = 0
+  const byCategory = new Map()
+  const bySeason = new Map()
+  for (const g of groups) {
+    total += g.count
+    byCategory.set(g.category, (byCategory.get(g.category) ?? 0) + g.count)
+    bySeason.set(g.season, (bySeason.get(g.season) ?? 0) + g.count)
+  }
+  const top = map => {
+    let best = null
+    let tied = false
+    for (const [key, count] of map) {
+      if (!best || count > best.count) {
+        best = { key, count }
+        tied = false
+      } else if (count === best.count) {
+        tied = true
+      }
+    }
+    return { best, tied }
+  }
+  const cat = top(byCategory)
+  const sea = top(bySeason)
+  return { total, cat: cat.best, catTied: cat.tied, season: sea.best, seasonTied: sea.tied }
+}
+
+// Large /api/trades results (rows beyond this count, with no small
+// explicit limit) are identical in shape to the small path but
+// streamed: on the 16M-row database a single-buyer fetch is ~584k
+// rows / 90MB, and materializing the row array plus one giant
+// JSON.stringify string dominated that request (~1.9s on Unraid,
+// vs ~0.9s for the Go port). Streaming iterates the statement in
+// batches of 1000, JSON.stringifies each batch (the same encoder
+// res.json uses, on objects with the same key order), and writes
+// the envelope pieces in order, so the bytes are unchanged while a
+// slow or fast client overlaps the remaining DB/stringify work and
+// peak JS heap stays near one batch instead of the whole result.
+// Column order for the raw fast path is verified per statement at
+// runtime; if SELECT * ever returns different columns we iterate
+// plain row objects instead. Trade-off: the streamed response has
+// no Content-Length/ETag (neither is knowable before the rows are
+// produced) and is sent chunked; the compression middleware sees
+// the same writes and compresses incrementally as before.
+const STREAM_MIN_ROWS = 5000
+const tradeRowColumns = ['buyer', 'card_id', 'category', 'price', 'season', 'seller', 'timestamp', 'card_name']
+
+async function streamTrades(res, sqlQuery, tot, lastUpdated) {
+  const stmt = db.prepare(sqlQuery[0])
+  const columns = stmt.columns()
+  const useRaw =
+    columns.length === tradeRowColumns.length && columns.every((column, i) => column.name === tradeRowColumns[i])
+  if (useRaw) stmt.raw(true)
+  const rows = useRaw ? stmt.iterate(...sqlQuery[1]) : prepareCached(sqlQuery[0]).iterate(...sqlQuery[1])
+
+  res.status(200)
+  res.setHeader('Content-Type', 'application/json; charset=utf-8')
+  // Mirror res.json key-dropping for undefined values exactly: the
+  // legacy tot above is undefined for filtered queries (see the
+  // /api/trades handler), and res.json omits the count key then.
+  res.write(tot === undefined ? '{"trades":[' : `{"count":${JSON.stringify(tot)},"trades":[`)
+
+  let first = true
+  let batch = []
+  const flush = async () => {
+    if (!batch.length) return
+    const chunk = (first ? '' : ',') + JSON.stringify(batch).slice(1, -1)
+    batch = []
+    first = false
+    if (!res.write(chunk)) {
+      await new Promise(resolve => {
+        const done = () => {
+          res.removeListener('drain', done)
+          res.removeListener('close', done)
+          resolve()
+        }
+        res.once('drain', done)
+        res.once('close', done)
+      })
+    }
+  }
+  for (const row of rows) {
+    batch.push(
+      useRaw
+        ? { buyer: row[0], card_id: row[1], category: row[2], price: row[3], season: row[4], seller: row[5], timestamp: row[6], card_name: row[7] }
+        : row
+    )
+    if (batch.length >= 1000) await flush()
+  }
+  await flush()
+  res.end(`],"last_updated":${JSON.stringify(lastUpdated)}}`)
+}
+
 app.get('/api/tradestotal', limiter, async (req, res) => {
   try {
     const origin = req.headers['x-origin']
@@ -408,7 +536,7 @@ app.get('/api/tradestotal', limiter, async (req, res) => {
     if (tot === undefined) {
       tot =
         Object.keys(req.query).filter(key => validParameters.includes(key)).length > 0
-          ? prepareCached(sqlQuery[2]).get(...sqlQuery[1]).total_count
+          ? cachedCount(sqlQuery)
           : newestRecord.records
     }
     if (Array.isArray(tot)) tot = tot[0] ? tot[0].total_count : 0
@@ -486,7 +614,6 @@ const tradesLimiter = rateLimit({
 app.get('/api/trades', tradesLimiter, async (req, res) => {
   try {
     const sqlQuery = parse(req.query, 1000)
-    const data = prepareCached(sqlQuery[0]).all(...sqlQuery[1])
     const newestRecord = stmts.newestRecord.get()
     const tot =
       Object.keys(req.query).filter(key => validParameters.includes(key)).length > 0
@@ -501,7 +628,29 @@ app.get('/api/trades', tradesLimiter, async (req, res) => {
       },
       'Trades hit'
     )
-    return res.json({ count: tot, trades: data, last_updated: newestRecord.last_updated })
+    const requestedLimit = req.query.limit !== undefined ? parseInt(req.query.limit, 10) : NaN
+    let largeResult = false
+    if (!Number.isFinite(requestedLimit) || requestedLimit < 0 || requestedLimit > STREAM_MIN_ROWS) {
+      // Gate on the true matching-row count. The legacy tot above
+      // cannot be used: sqlQuery[2] here is a SELECT * (parse was
+      // called without method 'count'), so .count on its first row
+      // is undefined for filtered queries and the res.json envelope
+      // silently drops the count key -- behavior the streamed path
+      // reproduces byte-for-byte in streamTrades. (With no matching
+      // row the legacy expression above already threw into the 500
+      // catch before reaching this point, as before.)
+      let matching = tot
+      if (Object.keys(req.query).filter(key => validParameters.includes(key)).length > 0) {
+        const countQuery = parse(req.query, 1000, undefined, 'count')
+        matching = prepareCached(countQuery[2]).get(...countQuery[1]).total_count
+      }
+      largeResult = typeof matching === 'number' && matching > STREAM_MIN_ROWS
+    }
+    if (!largeResult) {
+      const data = prepareCached(sqlQuery[0]).all(...sqlQuery[1])
+      return res.json({ count: tot, trades: data, last_updated: newestRecord.last_updated })
+    }
+    return await streamTrades(res, sqlQuery, tot, newestRecord.last_updated)
   } catch (error) {
     logger.error(
       {
@@ -513,6 +662,13 @@ app.get('/api/trades', tradesLimiter, async (req, res) => {
       `An error occured on the /trades route`
     )
 
+    if (res.headersSent) {
+      // Streaming already started: the status line and envelope prefix
+      // are on the wire, so surface a truncated body instead of
+      // trying to send a 500 JSON error over it.
+      res.destroy(error)
+      return
+    }
     return res.status(500).json({ error: error.message })
   }
 })
@@ -531,8 +687,14 @@ app.get('/api/trades-wrapped', wrappedLimiter, async (req, res) => {
     const startTimestamp = 1735689600
     const endTimestamp = 1767225599
 
-    const { buyTot } = stmts.wrappedBuyCount.get(String(nation), startTimestamp, endTimestamp)
-    const { sellTot } = stmts.wrappedSellCount.get(String(nation), startTimestamp, endTimestamp)
+    const buySummary = summarizeWrappedGroups(
+      stmts.wrappedGroupsBuy.all(String(nation), startTimestamp, endTimestamp)
+    )
+    const sellSummary = summarizeWrappedGroups(
+      stmts.wrappedGroupsSell.all(String(nation), startTimestamp, endTimestamp)
+    )
+    const buyTot = buySummary.total
+    const sellTot = sellSummary.total
     if (buyTot === 0 && sellTot === 0) return { buyTot: 0, sellTot: 0 }
 
     const earliestBuy = stmts.wrappedEarliestBuy.get(nation, startTimestamp, endTimestamp)
@@ -541,13 +703,25 @@ app.get('/api/trades-wrapped', wrappedLimiter, async (req, res) => {
     const mostExpensiveBuy = stmts.wrappedMostExpensiveBuy.get(nation, startTimestamp, endTimestamp)
     const mostExpensiveSale = stmts.wrappedMostExpensiveSale.get(nation, startTimestamp, endTimestamp)
 
-    const mostTradedCategory = stmts.wrappedMostCategoryBuy.get(nation, startTimestamp, endTimestamp) || { rarity: '', count: 0 }
+    // Derived tops unless tied at the top (see summarizeWrappedGroups);
+    // the dedicated queries remain the fallback for tied/empty sides.
+    const mostTradedCategory =
+      buySummary.catTied || !buySummary.cat
+        ? stmts.wrappedMostCategoryBuy.get(nation, startTimestamp, endTimestamp) || { rarity: '', count: 0 }
+        : { category: buySummary.cat.key, count: buySummary.cat.count }
     const mostTradedCategorySold =
-      stmts.wrappedMostCategorySell.get(nation, startTimestamp, endTimestamp) || { rarity: '', count: 0 }
+      sellSummary.catTied || !sellSummary.cat
+        ? stmts.wrappedMostCategorySell.get(nation, startTimestamp, endTimestamp) || { rarity: '', count: 0 }
+        : { category: sellSummary.cat.key, count: sellSummary.cat.count }
 
-    const mostTradedSeason = stmts.wrappedMostSeasonBuy.get(nation, startTimestamp, endTimestamp) || { season: 4, count: 0 }
+    const mostTradedSeason =
+      buySummary.seasonTied || !buySummary.season
+        ? stmts.wrappedMostSeasonBuy.get(nation, startTimestamp, endTimestamp) || { season: 4, count: 0 }
+        : { season: buySummary.season.key, count: buySummary.season.count }
     const mostTradedSeasonSold =
-      stmts.wrappedMostSeasonSell.get(nation, startTimestamp, endTimestamp) || { season: 4, count: 0 }
+      sellSummary.seasonTied || !sellSummary.season
+        ? stmts.wrappedMostSeasonSell.get(nation, startTimestamp, endTimestamp) || { season: 4, count: 0 }
+        : { season: sellSummary.season.key, count: sellSummary.season.count }
 
     res.json({
       buyTot,
