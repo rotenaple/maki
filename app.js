@@ -129,31 +129,50 @@ function prepareCached(sql) {
 }
 
 // Materialized single-equality counts (season, category, and the
-// season+category pair) and per-day timestamp buckets, maintained
-// by INSERT triggers on trades so they stay current without handler
-// changes. The typeof guards mirror the fast paths' matching rules:
-// only integer-valued seasons, TEXT categories (counter key
-// lowercased, like COLLATE NOCASE), and numeric timestamps are
-// counted.
+// season+category pair) and per-day timestamp buckets. The typeof
+// guards mirror the fast paths' matching rules: only integer-valued
+// seasons, TEXT categories (counter key lowercased, like COLLATE
+// NOCASE), and numeric timestamps are counted.
+//
+// Maintenance is handler-side and batched (round 3): /api/insert
+// no longer relies on per-row INSERT triggers, which cost ~+156ms
+// per 10k inserted rows on the local fixture (six trigger firings
+// per row, each an upsert plus a meta UPDATE). Instead the handler
+// group-aggregates the just-inserted rowid range in the same
+// transaction (applyBatchCounters below) and applies one upsert per
+// distinct season/category/season_category/day key plus a single
+// meta delta -- measured ~36% faster end-to-end at 10k rows and
+// ~50% at 100k on the fixture, with counter dumps identical to the
+// trigger version on main, edge, typed and typeless schemas. The
+// grouping CASE expressions are copied from the trigger/rebuild
+// guards and evaluated by SQLite over the stored rows, so column
+// affinity conversions and deviant storage types (TEXT seasons,
+// BLOBs, huge REAL seasons) classify exactly as the triggers did;
+// classifying raw JS values in the handler does not (it misses
+// affinity-converted values and CAST-saturating seasons).
 //
 // trade_meta is a one-row fingerprint (id = 1): total row count,
 // the totals the counters/buckets should sum to, and the count of
-// non-NULL non-numeric timestamps. The same triggers increment it
-// alongside the counters, and rebuildMaterialized() resets it from
-// the aggregates it rebuilds from. Startup reconciles by comparing
-// meta against COUNT(*) on trades and SUM(cnt) over the small
-// materialized tables only -- no typeof scans over trades.
+// non-NULL non-numeric timestamps. The handler increments it once
+// per batch alongside the counter upserts, and
+// rebuildMaterialized() resets it from the aggregates it rebuilds
+// from. Startup reconciles by comparing meta against COUNT(*) on
+// trades and SUM(cnt) over the small materialized tables only --
+// no typeof scans over trades.
 //
-// Limitation (same class as the Go port's fingerprint): an external
-// UPDATE that changes values without changing the row count does
-// not move cnt or any counter sum, so it can desync meta/counters
-// undetected (e.g. season 'x' -> 5, or a numeric timestamp -> TEXT).
-// The dataset is append-only, and external DELETEs/INSERTs are
-// still caught: a DELETE leaves meta.cnt ahead of COUNT(*), and an
-// INSERT through any connection fires the triggers.
-//
-// Triggers are DROP+CREATE (not IF NOT EXISTS) so a database
-// created by pre-meta code gets the meta-maintaining bodies here.
+// Limitation (same class as the Go port's fingerprint, widened by
+// dropping the triggers): inserts made directly in SQL while the
+// server is running do not move the counters or meta.cnt, so they
+// are stale until the next restart -- which the fingerprint check
+// catches (meta.cnt lags COUNT(*)) and rebuilds from, restoring
+// exact counts. An external UPDATE that changes values without
+// changing the row count still desyncs meta/counters undetected
+// (e.g. season 'x' -> 5, or a numeric timestamp -> TEXT), as
+// before; a lone external DELETE is still caught (meta.cnt ahead
+// of COUNT(*)). The dataset is append-only. Databases created by
+// the trigger version have its six triggers dropped here at boot;
+// reverting to that version recreates them (DROP+CREATE there) and
+// the handler-maintained meta/counters are already consistent.
 db.exec(`
   CREATE TABLE IF NOT EXISTS trade_counts (
     kind TEXT NOT NULL, key TEXT NOT NULL, cnt INTEGER NOT NULL, PRIMARY KEY (kind, key));
@@ -168,50 +187,90 @@ db.exec(`
     bucket_cnt INTEGER NOT NULL,
     bad_ts_cnt INTEGER NOT NULL);
   DROP TRIGGER IF EXISTS trg_trade_counts_season;
-  CREATE TRIGGER trg_trade_counts_season AFTER INSERT ON trades
-  WHEN typeof(NEW.season) IN ('integer', 'real') AND NEW.season = CAST(NEW.season AS INTEGER)
-  BEGIN
-    INSERT INTO trade_counts (kind, key, cnt) VALUES ('season', CAST(CAST(NEW.season AS INTEGER) AS TEXT), 1)
-    ON CONFLICT (kind, key) DO UPDATE SET cnt = cnt + 1;
-    UPDATE trade_meta SET season_cnt = season_cnt + 1 WHERE id = 1;
-  END;
   DROP TRIGGER IF EXISTS trg_trade_counts_category;
-  CREATE TRIGGER trg_trade_counts_category AFTER INSERT ON trades
-  WHEN typeof(NEW.category) = 'text'
-  BEGIN
-    INSERT INTO trade_counts (kind, key, cnt) VALUES ('category', lower(NEW.category), 1)
-    ON CONFLICT (kind, key) DO UPDATE SET cnt = cnt + 1;
-    UPDATE trade_meta SET category_cnt = category_cnt + 1 WHERE id = 1;
-  END;
   DROP TRIGGER IF EXISTS trg_trade_counts_season_category;
-  CREATE TRIGGER trg_trade_counts_season_category AFTER INSERT ON trades
-  WHEN typeof(NEW.season) IN ('integer', 'real') AND NEW.season = CAST(NEW.season AS INTEGER) AND typeof(NEW.category) = 'text'
-  BEGIN
-    INSERT INTO trade_counts (kind, key, cnt)
-    VALUES ('season_category', CAST(CAST(NEW.season AS INTEGER) AS TEXT) || '|' || lower(NEW.category), 1)
-    ON CONFLICT (kind, key) DO UPDATE SET cnt = cnt + 1;
-    UPDATE trade_meta SET season_category_cnt = season_category_cnt + 1 WHERE id = 1;
-  END;
   DROP TRIGGER IF EXISTS trg_trade_day_buckets;
-  CREATE TRIGGER trg_trade_day_buckets AFTER INSERT ON trades
-  WHEN typeof(NEW.timestamp) IN ('integer', 'real')
-  BEGIN
-    INSERT INTO trade_day_buckets (day, cnt) VALUES (CAST(NEW.timestamp / 86400 AS INTEGER), 1)
-    ON CONFLICT (day) DO UPDATE SET cnt = cnt + 1;
-    UPDATE trade_meta SET bucket_cnt = bucket_cnt + 1 WHERE id = 1;
-  END;
   DROP TRIGGER IF EXISTS trg_trade_meta_cnt;
-  CREATE TRIGGER trg_trade_meta_cnt AFTER INSERT ON trades
-  BEGIN
-    UPDATE trade_meta SET cnt = cnt + 1 WHERE id = 1;
-  END;
   DROP TRIGGER IF EXISTS trg_trade_meta_bad_ts;
-  CREATE TRIGGER trg_trade_meta_bad_ts AFTER INSERT ON trades
-  WHEN NEW.timestamp IS NOT NULL AND typeof(NEW.timestamp) NOT IN ('integer', 'real')
-  BEGIN
-    UPDATE trade_meta SET bad_ts_cnt = bad_ts_cnt + 1 WHERE id = 1;
-  END;
 `)
+
+// Batched counter maintenance for /api/insert (see the materialized
+// tables comment above). Prepared here, after the tables exist.
+// applyBatchCounters must run inside the insert transaction: it
+// re-reads the just-inserted rowid range [firstRowid, lastRowid]
+// (captured from insertTrade's lastInsertRowid per row; the handler
+// runs synchronously on this single connection under the
+// transaction's write lock, so no other insert can interleave into
+// the range). The GROUP BY CASE keys are the old trigger guards
+// evaluated over stored rows, so affinity conversions are already
+// applied and classification matches the triggers exactly. Season
+// and day keys are selected as TEXT so absurd magnitudes (CAST
+// saturating at int64 max) round-trip through JS without precision
+// loss; the day-bucket upsert binds the text back into the INTEGER
+// PRIMARY KEY column, which converts it to the exact integer.
+const stmtBatchGroups = db.prepare(`
+  SELECT
+    CASE WHEN typeof(season) IN ('integer', 'real') AND season = CAST(season AS INTEGER)
+      THEN CAST(CAST(season AS INTEGER) AS TEXT) END AS s,
+    CASE WHEN typeof(category) = 'text' THEN lower(category) END AS c,
+    CASE WHEN typeof(timestamp) IN ('integer', 'real')
+      THEN CAST(CAST(timestamp / 86400 AS INTEGER) AS TEXT) END AS d,
+    CASE WHEN timestamp IS NOT NULL AND typeof(timestamp) NOT IN ('integer', 'real')
+      THEN 1 ELSE 0 END AS bad,
+    COUNT(*) AS cnt
+  FROM trades
+  WHERE rowid BETWEEN ? AND ?
+  GROUP BY 1, 2, 3, 4`)
+const stmtUpsertCount = db.prepare(`
+  INSERT INTO trade_counts (kind, key, cnt) VALUES (?, ?, ?)
+  ON CONFLICT (kind, key) DO UPDATE SET cnt = cnt + excluded.cnt`)
+const stmtUpsertBucket = db.prepare(`
+  INSERT INTO trade_day_buckets (day, cnt) VALUES (?, ?)
+  ON CONFLICT (day) DO UPDATE SET cnt = cnt + excluded.cnt`)
+const stmtMetaDelta = db.prepare(`
+  UPDATE trade_meta
+  SET cnt = cnt + ?, season_cnt = season_cnt + ?, category_cnt = category_cnt + ?,
+      season_category_cnt = season_category_cnt + ?, bucket_cnt = bucket_cnt + ?,
+      bad_ts_cnt = bad_ts_cnt + ?
+  WHERE id = 1`)
+
+function applyBatchCounters(firstRowid, lastRowid, insertedCount) {
+  const seasonMap = new Map()
+  const categoryMap = new Map()
+  const seasonCategoryMap = new Map()
+  const dayMap = new Map()
+  let seasonTot = 0
+  let categoryTot = 0
+  let seasonCategoryTot = 0
+  let bucketTot = 0
+  let badTsTot = 0
+  for (const g of stmtBatchGroups.all(firstRowid, lastRowid)) {
+    if (g.s !== null) {
+      const key = String(g.s)
+      seasonMap.set(key, (seasonMap.get(key) ?? 0) + g.cnt)
+      seasonTot += g.cnt
+    }
+    if (g.c !== null) {
+      categoryMap.set(g.c, (categoryMap.get(g.c) ?? 0) + g.cnt)
+      categoryTot += g.cnt
+    }
+    if (g.s !== null && g.c !== null) {
+      const key = `${g.s}|${g.c}`
+      seasonCategoryMap.set(key, (seasonCategoryMap.get(key) ?? 0) + g.cnt)
+      seasonCategoryTot += g.cnt
+    }
+    if (g.d !== null) {
+      dayMap.set(g.d, (dayMap.get(g.d) ?? 0) + g.cnt)
+      bucketTot += g.cnt
+    }
+    if (g.bad === 1) badTsTot += g.cnt
+  }
+  for (const [key, cnt] of seasonMap) stmtUpsertCount.run('season', key, cnt)
+  for (const [key, cnt] of categoryMap) stmtUpsertCount.run('category', key, cnt)
+  for (const [key, cnt] of seasonCategoryMap) stmtUpsertCount.run('season_category', key, cnt)
+  for (const [day, cnt] of dayMap) stmtUpsertBucket.run(day, cnt)
+  stmtMetaDelta.run(insertedCount, seasonTot, categoryTot, seasonCategoryTot, bucketTot, badTsTot)
+}
 
 function rebuildMaterialized() {
   // Single trades scan: group by (valid season, lowercased text category,
@@ -260,11 +319,12 @@ function rebuildMaterialized() {
   `)
 }
 
-// Fingerprint check: meta (maintained by the INSERT triggers)
-// must agree with COUNT(*) and with the sums of the materialized
-// tables. Any external DELETE, or an INSERT that bypassed the
-// triggers, desyncs meta.cnt vs COUNT(*) and forces a rebuild;
-// the *_cnt fields catch counter/meta drift in either direction.
+// Fingerprint check: meta (maintained by the /api/insert handler's
+// batched upserts) must agree with COUNT(*) and with the sums of
+// the materialized tables. Any external DELETE, or a direct-SQL
+// INSERT that bypassed the handler, desyncs meta.cnt vs COUNT(*)
+// and forces a rebuild; the *_cnt fields catch counter/meta drift
+// in either direction.
 function metaFingerprintConsistent() {
   const meta = db
     .prepare('SELECT cnt, season_cnt, category_cnt, season_category_cnt, bucket_cnt FROM trade_meta WHERE id = 1')
@@ -412,12 +472,14 @@ function deepSeekPage(limit, offset) {
 
 // Result cache for tradestotal shapes the materialized counters do
 // not cover (price=, ranges, season+price, ...), keyed by the SQL,
-// its binds, and trade_meta.cnt. The insert triggers bump cnt on
-// every trades INSERT (via /api/insert or any other connection), so
-// a cached count is reused only while the table is insert-quiescent
-// and is recomputed on the first request after any insert. External
-// UPDATEs/DELETEs do not move cnt -- the same documented limitation
-// as the trade_counts fingerprint above. Bounded like stmtCache.
+// its binds, and trade_meta.cnt. /api/insert bumps cnt once per
+// batch (applyBatchCounters), so a cached count is reused only
+// while handler inserts are quiescent and is recomputed on the
+// first request after any batch. Direct-SQL inserts while the
+// server is running do not move cnt (stale until restart rebuilds,
+// see the materialized tables comment) -- the same documented
+// limitation class as the trade_counts fingerprint above. Bounded
+// like stmtCache.
 const countResultCache = new Map()
 const stmtMetaCnt = db.prepare('SELECT cnt FROM trade_meta WHERE id = 1')
 function cachedCount(sqlQuery) {
@@ -867,8 +929,10 @@ app.post('/api/insert', async (req, res) => {
 
   try {
     db.transaction(() => {
+      let firstRowid = null
+      let lastRowid = null
       trades.forEach(trade => {
-        stmts.insertTrade.run(
+        const info = stmts.insertTrade.run(
           trade.buyer,
           trade.seller,
           trade.card_id,
@@ -878,7 +942,17 @@ app.post('/api/insert', async (req, res) => {
           trade.timestamp,
           trade.card_name
         )
+        if (firstRowid === null) firstRowid = info.lastInsertRowid
+        lastRowid = info.lastInsertRowid
       })
+
+      // Batched replacement for the old per-row INSERT triggers:
+      // counter/bucket/meta maintenance for exactly the rows just
+      // inserted, in this same transaction (a throw above or in
+      // applyBatchCounters rolls back trades, counters and meta
+      // together, as the triggers did). An empty batch inserts no
+      // rows and applies no delta, as before.
+      if (firstRowid !== null) applyBatchCounters(firstRowid, lastRowid, trades.length)
 
       const current_timestamp = Math.round(Date.now() / 1000)
       const num_rows = stmts.totalRows.get().count
