@@ -119,7 +119,8 @@ function prepareCached(sql) {
   return stmt
 }
 
-// Materialized single-equality counts (season/category) and per-day
+// Materialized single-equality counts (season, category, and the
+// season+category pair) and per-day
 // timestamp buckets, maintained by triggers on trades so they stay
 // current without handler changes. Rebuilt at startup whenever the
 // stored sums disagree with the trades table (e.g. after the DB
@@ -144,6 +145,13 @@ db.exec(`
     INSERT INTO trade_counts (kind, key, cnt) VALUES ('category', lower(NEW.category), 1)
     ON CONFLICT (kind, key) DO UPDATE SET cnt = cnt + 1;
   END;
+  CREATE TRIGGER IF NOT EXISTS trg_trade_counts_season_category AFTER INSERT ON trades
+  WHEN typeof(NEW.season) IN ('integer', 'real') AND NEW.season = CAST(NEW.season AS INTEGER) AND typeof(NEW.category) = 'text'
+  BEGIN
+    INSERT INTO trade_counts (kind, key, cnt)
+    VALUES ('season_category', CAST(CAST(NEW.season AS INTEGER) AS TEXT) || '|' || lower(NEW.category), 1)
+    ON CONFLICT (kind, key) DO UPDATE SET cnt = cnt + 1;
+  END;
   CREATE TRIGGER IF NOT EXISTS trg_trade_day_buckets AFTER INSERT ON trades
   WHEN typeof(NEW.timestamp) IN ('integer', 'real')
   BEGIN
@@ -163,6 +171,10 @@ function rebuildMaterialized() {
       SELECT 'category', lower(category), COUNT(*) FROM trades
       WHERE typeof(category) = 'text'
       GROUP BY 1, 2;
+    INSERT INTO trade_counts (kind, key, cnt)
+      SELECT 'season_category', CAST(CAST(season AS INTEGER) AS TEXT) || '|' || lower(category), COUNT(*) FROM trades
+      WHERE typeof(season) IN ('integer', 'real') AND season = CAST(season AS INTEGER) AND typeof(category) = 'text'
+      GROUP BY 1, 2;
     DELETE FROM trade_day_buckets;
     INSERT INTO trade_day_buckets (day, cnt)
       SELECT CAST(timestamp / 86400 AS INTEGER), COUNT(*) FROM trades
@@ -178,6 +190,8 @@ function materializedConsistent() {
       sum(`SELECT COUNT(*) AS n FROM trades WHERE typeof(season) IN ('integer', 'real') AND season = CAST(season AS INTEGER)`) &&
     sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_counts WHERE kind = 'category'`) ===
       sum(`SELECT COUNT(*) AS n FROM trades WHERE typeof(category) = 'text'`) &&
+    sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_counts WHERE kind = 'season_category'`) ===
+      sum(`SELECT COUNT(*) AS n FROM trades WHERE typeof(season) IN ('integer', 'real') AND season = CAST(season AS INTEGER) AND typeof(category) = 'text'`) &&
     sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_day_buckets`) ===
       sum(`SELECT COUNT(*) AS n FROM trades WHERE typeof(timestamp) IN ('integer', 'real')`)
   )
@@ -248,18 +262,21 @@ const stmtBoundaryRow = db.prepare(`
 
 function fastCount(query) {
   const filterKeys = Object.keys(query).filter(key => validParameters.includes(key))
-  if (filterKeys.length !== 1) return undefined
-  const key = filterKeys[0]
-  if (key === 'season') {
-    const n = Number(query.season)
-    if (!Number.isInteger(n)) return undefined
-    return stmtCountLookup.get('season', String(n))?.cnt ?? 0
-  }
-  if (key === 'category') {
+  const seasonNumber = filterKeys.includes('season') ? Number(query.season) : undefined
+  const seasonOk = seasonNumber !== undefined && Number.isInteger(seasonNumber)
+  let categoryCode
+  if (filterKeys.includes('category')) {
     const normalized = String(query.category).toLowerCase().replaceAll(' ', '-')
-    if (!tradeCategories.includes(normalized)) return undefined
-    const code = normalized === 'ultra-rare' ? 'ur' : normalized[0]
-    return stmtCountLookup.get('category', code.toLowerCase())?.cnt ?? 0
+    if (tradeCategories.includes(normalized)) categoryCode = (normalized === 'ultra-rare' ? 'ur' : normalized[0]).toLowerCase()
+  }
+  if (filterKeys.length === 1 && filterKeys[0] === 'season' && seasonOk) {
+    return stmtCountLookup.get('season', String(seasonNumber))?.cnt ?? 0
+  }
+  if (filterKeys.length === 1 && filterKeys[0] === 'category' && categoryCode) {
+    return stmtCountLookup.get('category', categoryCode)?.cnt ?? 0
+  }
+  if (filterKeys.length === 2 && seasonOk && categoryCode) {
+    return stmtCountLookup.get('season_category', `${seasonNumber}|${categoryCode}`)?.cnt ?? 0
   }
   return undefined
 }
