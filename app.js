@@ -38,7 +38,17 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_trades_category ON trades (category COLLATE NOCASE);
   CREATE INDEX IF NOT EXISTS idx_trades_season ON trades (season);
   CREATE INDEX IF NOT EXISTS idx_trades_price ON trades (price);
+  CREATE INDEX IF NOT EXISTS idx_trades_card_timestamp ON trades (card_id, timestamp);
+  CREATE INDEX IF NOT EXISTS idx_trades_buyer_cover ON trades (buyer COLLATE NOCASE, timestamp DESC, seller, card_id, category, price, season, card_name);
 `)
+
+// Only two indexes beyond the baseline set, each the sole server of a
+// hot shape (measured by drop-one attribution on a 2M-row fixture):
+// card_timestamp for cardid+season+sincetime polls, and the buyer
+// cover for wrapped/buyer-fetch index-only scans. The timestamp
+// cover and category/season/price composites served no shape once
+// the materialized counters exist, so they are deliberately omitted
+// to keep storage/insert/startup costs near upstream.
 
 const stmts = {
   newestRecord: db.prepare('SELECT * FROM records ORDER BY last_updated DESC LIMIT 1'),
