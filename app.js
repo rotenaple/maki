@@ -128,12 +128,14 @@ function prepareCached(sql) {
   return stmt
 }
 
-// Materialized single-equality counts (season, category, and the
-// season+category pair), per-day timestamp buckets, and per-hour
+// Materialized single-equality counts (season, category, the
+// season+category pair, seller+category and season+buyer),
+// per-day timestamp buckets, and per-hour
 // category/season buckets for the filtered deep seek (round 4). The
 // typeof guards mirror the fast paths' matching rules: only
 // integer-valued seasons, TEXT categories (counter key lowercased,
-// like COLLATE NOCASE), and numeric timestamps are counted.
+// like COLLATE NOCASE), TEXT sellers/buyers (key lowercased), and
+// numeric timestamps are counted.
 //
 // Maintenance is handler-side and batched (round 3): /api/insert
 // no longer relies on per-row INSERT triggers, which cost ~+156ms
@@ -191,7 +193,9 @@ db.exec(`
     bucket_cnt INTEGER NOT NULL,
     bad_ts_cnt INTEGER NOT NULL,
     hour_category_cnt INTEGER NOT NULL DEFAULT 0,
-    hour_season_cnt INTEGER NOT NULL DEFAULT 0);
+    hour_season_cnt INTEGER NOT NULL DEFAULT 0,
+    seller_category_cnt INTEGER NOT NULL DEFAULT 0,
+    season_buyer_cnt INTEGER NOT NULL DEFAULT 0);
   DROP TRIGGER IF EXISTS trg_trade_counts_season;
   DROP TRIGGER IF EXISTS trg_trade_counts_category;
   DROP TRIGGER IF EXISTS trg_trade_counts_season_category;
@@ -200,18 +204,23 @@ db.exec(`
   DROP TRIGGER IF EXISTS trg_trade_meta_bad_ts;
 `)
 
-// Databases created before the hour buckets existed get the two new
-// meta columns here. The -1 default is a sentinel no real sum can
-// match, so the fingerprint below always fails (and rebuilds) once
-// after migration, even if the process dies between the ALTER and
-// the rebuild -- the hour table is empty and sums to 0 at that point,
-// which a 0 default would wrongly accept as consistent.
+// Databases created before the hour buckets (or the seller/buyer
+// counters) existed get those meta columns here. The -1 default is
+// a sentinel no real sum can match, so the fingerprint below always
+// fails (and rebuilds) once after migration, even if the process
+// dies between the ALTER and the rebuild -- the hour table is empty
+// and sums to 0 at that point, which a 0 default would wrongly
+// accept as consistent (likewise before the seller/buyer kinds).
 {
   const metaColumns = new Set(db.prepare('PRAGMA table_info(trade_meta)').all().map(col => col.name))
   if (!metaColumns.has('hour_category_cnt'))
     db.exec('ALTER TABLE trade_meta ADD COLUMN hour_category_cnt INTEGER NOT NULL DEFAULT -1')
   if (!metaColumns.has('hour_season_cnt'))
     db.exec('ALTER TABLE trade_meta ADD COLUMN hour_season_cnt INTEGER NOT NULL DEFAULT -1')
+  if (!metaColumns.has('seller_category_cnt'))
+    db.exec('ALTER TABLE trade_meta ADD COLUMN seller_category_cnt INTEGER NOT NULL DEFAULT -1')
+  if (!metaColumns.has('season_buyer_cnt'))
+    db.exec('ALTER TABLE trade_meta ADD COLUMN season_buyer_cnt INTEGER NOT NULL DEFAULT -1')
 }
 
 // Batched counter maintenance for /api/insert (see the materialized
@@ -239,10 +248,12 @@ const stmtBatchGroups = db.prepare(`
       THEN CAST(CAST(timestamp / 3600 AS INTEGER) AS TEXT) END AS h,
     CASE WHEN timestamp IS NOT NULL AND typeof(timestamp) NOT IN ('integer', 'real')
       THEN 1 ELSE 0 END AS bad,
+    CASE WHEN typeof(seller) = 'text' THEN lower(seller) END AS sl,
+    CASE WHEN typeof(buyer) = 'text' THEN lower(buyer) END AS bl,
     COUNT(*) AS cnt
   FROM trades
   WHERE rowid BETWEEN ? AND ?
-  GROUP BY 1, 2, 3, 4, 5`)
+  GROUP BY 1, 2, 3, 4, 5, 6, 7`)
 const stmtUpsertCount = db.prepare(`
   INSERT INTO trade_counts (kind, key, cnt) VALUES (?, ?, ?)
   ON CONFLICT (kind, key) DO UPDATE SET cnt = cnt + excluded.cnt`)
@@ -257,7 +268,8 @@ const stmtMetaDelta = db.prepare(`
   SET cnt = cnt + ?, season_cnt = season_cnt + ?, category_cnt = category_cnt + ?,
       season_category_cnt = season_category_cnt + ?, bucket_cnt = bucket_cnt + ?,
       bad_ts_cnt = bad_ts_cnt + ?, hour_category_cnt = hour_category_cnt + ?,
-      hour_season_cnt = hour_season_cnt + ?
+      hour_season_cnt = hour_season_cnt + ?, seller_category_cnt = seller_category_cnt + ?,
+      season_buyer_cnt = season_buyer_cnt + ?
   WHERE id = 1`)
 
 function applyBatchCounters(firstRowid, lastRowid, insertedCount) {
@@ -267,6 +279,8 @@ function applyBatchCounters(firstRowid, lastRowid, insertedCount) {
   const dayMap = new Map()
   const hourCategoryMap = new Map()
   const hourSeasonMap = new Map()
+  const sellerCategoryMap = new Map()
+  const seasonBuyerMap = new Map()
   let seasonTot = 0
   let categoryTot = 0
   let seasonCategoryTot = 0
@@ -274,6 +288,8 @@ function applyBatchCounters(firstRowid, lastRowid, insertedCount) {
   let badTsTot = 0
   let hourCategoryTot = 0
   let hourSeasonTot = 0
+  let sellerCategoryTot = 0
+  let seasonBuyerTot = 0
   for (const g of stmtBatchGroups.all(firstRowid, lastRowid)) {
     if (g.s !== null) {
       const key = String(g.s)
@@ -307,6 +323,16 @@ function applyBatchCounters(firstRowid, lastRowid, insertedCount) {
       else hourSeasonMap.set(mapKey, { hour: g.h, key: String(g.s), cnt: g.cnt })
       hourSeasonTot += g.cnt
     }
+    if (g.sl !== null && g.c !== null) {
+      const key = `${g.sl}|${g.c}`
+      sellerCategoryMap.set(key, (sellerCategoryMap.get(key) ?? 0) + g.cnt)
+      sellerCategoryTot += g.cnt
+    }
+    if (g.s !== null && g.bl !== null) {
+      const key = `${g.s}|${g.bl}`
+      seasonBuyerMap.set(key, (seasonBuyerMap.get(key) ?? 0) + g.cnt)
+      seasonBuyerTot += g.cnt
+    }
     if (g.bad === 1) badTsTot += g.cnt
   }
   for (const [key, cnt] of seasonMap) stmtUpsertCount.run('season', key, cnt)
@@ -315,16 +341,20 @@ function applyBatchCounters(firstRowid, lastRowid, insertedCount) {
   for (const [day, cnt] of dayMap) stmtUpsertBucket.run(day, cnt)
   for (const { hour, key, cnt } of hourCategoryMap.values()) stmtUpsertHourBucket.run(hour, 'category', key, cnt)
   for (const { hour, key, cnt } of hourSeasonMap.values()) stmtUpsertHourBucket.run(hour, 'season', key, cnt)
+  for (const [key, cnt] of sellerCategoryMap) stmtUpsertCount.run('seller_category', key, cnt)
+  for (const [key, cnt] of seasonBuyerMap) stmtUpsertCount.run('season_buyer', key, cnt)
   stmtMetaDelta.run(
-    insertedCount, seasonTot, categoryTot, seasonCategoryTot, bucketTot, badTsTot, hourCategoryTot, hourSeasonTot
+    insertedCount, seasonTot, categoryTot, seasonCategoryTot, bucketTot, badTsTot, hourCategoryTot, hourSeasonTot,
+    sellerCategoryTot, seasonBuyerTot
   )
 }
 
 function rebuildMaterialized() {
   // Single trades scan: group by (valid season, lowercased text
-  // category, day bucket, hour bucket, bad-timestamp flag) into a
-  // temp table, then derive every counter, bucket, and meta total
-  // from those groups. The CASE keys mirror the old per-kind guards
+  // category, day bucket, hour bucket, bad-timestamp flag, lowercased
+  // text seller, lowercased text buyer) into a temp table, then
+  // derive every counter, bucket, and meta total from those groups.
+  // The CASE keys mirror the per-kind guards
   // exactly: a row failing a guard lands in the NULL group for that
   // dimension and is excluded only from the kinds whose guard it
   // fails (e.g. a TEXT season still counts toward its category and
@@ -346,9 +376,11 @@ function rebuildMaterialized() {
         THEN CAST(timestamp / 3600 AS INTEGER) END AS h,
       CASE WHEN timestamp IS NOT NULL AND typeof(timestamp) NOT IN ('integer', 'real')
         THEN 1 ELSE 0 END AS bad,
+      CASE WHEN typeof(seller) = 'text' THEN lower(seller) END AS sl,
+      CASE WHEN typeof(buyer) = 'text' THEN lower(buyer) END AS bl,
       COUNT(*) AS cnt
     FROM trades
-    GROUP BY 1, 2, 3, 4, 5;
+    GROUP BY 1, 2, 3, 4, 5, 6, 7;
     INSERT INTO trade_counts (kind, key, cnt)
       SELECT 'season', CAST(s AS TEXT), SUM(cnt) FROM _rebuild_grp WHERE s IS NOT NULL GROUP BY s;
     INSERT INTO trade_counts (kind, key, cnt)
@@ -364,9 +396,15 @@ function rebuildMaterialized() {
     INSERT INTO trade_hour_buckets (hour, kind, key, cnt)
       SELECT h, 'season', CAST(s AS TEXT), SUM(cnt) FROM _rebuild_grp
       WHERE h IS NOT NULL AND s IS NOT NULL GROUP BY h, s;
+    INSERT INTO trade_counts (kind, key, cnt)
+      SELECT 'seller_category', sl || '|' || c, SUM(cnt) FROM _rebuild_grp
+      WHERE sl IS NOT NULL AND c IS NOT NULL GROUP BY sl, c;
+    INSERT INTO trade_counts (kind, key, cnt)
+      SELECT 'season_buyer', CAST(s AS TEXT) || '|' || bl, SUM(cnt) FROM _rebuild_grp
+      WHERE s IS NOT NULL AND bl IS NOT NULL GROUP BY s, bl;
     INSERT OR REPLACE INTO trade_meta
       (id, cnt, season_cnt, category_cnt, season_category_cnt, bucket_cnt, bad_ts_cnt,
-       hour_category_cnt, hour_season_cnt)
+       hour_category_cnt, hour_season_cnt, seller_category_cnt, season_buyer_cnt)
     SELECT 1,
       (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp),
       (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE s IS NOT NULL),
@@ -375,7 +413,9 @@ function rebuildMaterialized() {
       (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE d IS NOT NULL),
       (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE bad = 1),
       (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE h IS NOT NULL AND c IS NOT NULL),
-      (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE h IS NOT NULL AND s IS NOT NULL);
+      (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE h IS NOT NULL AND s IS NOT NULL),
+      (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE sl IS NOT NULL AND c IS NOT NULL),
+      (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE s IS NOT NULL AND bl IS NOT NULL);
     DROP TABLE temp._rebuild_grp;
   `)
 }
@@ -389,7 +429,7 @@ function rebuildMaterialized() {
 function metaFingerprintConsistent() {
   const meta = db
     .prepare(
-      'SELECT cnt, season_cnt, category_cnt, season_category_cnt, bucket_cnt, hour_category_cnt, hour_season_cnt FROM trade_meta WHERE id = 1'
+      'SELECT cnt, season_cnt, category_cnt, season_category_cnt, bucket_cnt, hour_category_cnt, hour_season_cnt, seller_category_cnt, season_buyer_cnt FROM trade_meta WHERE id = 1'
     )
     .get()
   if (!meta) return false
@@ -406,7 +446,11 @@ function metaFingerprintConsistent() {
     meta.hour_category_cnt ===
       sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_hour_buckets WHERE kind = 'category'`) &&
     meta.hour_season_cnt ===
-      sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_hour_buckets WHERE kind = 'season'`)
+      sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_hour_buckets WHERE kind = 'season'`) &&
+    meta.seller_category_cnt ===
+      sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_counts WHERE kind = 'seller_category'`) &&
+    meta.season_buyer_cnt ===
+      sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_counts WHERE kind = 'season_buyer'`)
   )
 }
 
@@ -532,6 +576,48 @@ function fastCount(query) {
   }
   if (filterKeys.length === 2 && seasonOk && categoryCode) {
     return stmtCountLookup.get('season_category', `${seasonNumber}|${categoryCode}`)?.cnt ?? 0
+  }
+  // Party pairs: parse() binds seller/buyer with spaces -> '_' under
+  // COLLATE NOCASE and skips the bind for '', 'all' (any case) etc.,
+  // so only a real ASCII string maps to a stored lower() key; every
+  // other shape (arrays, empty/'all', non-ASCII -- SQLite lower()/
+  // NOCASE fold ASCII only) falls through to parse() unchanged. The
+  // category part reuses categoryCode above, i.e. the code parse()
+  // binds for a known category name. Season additionally must be a
+  // string naming a safe integer, so String(Number(...)) is the
+  // exact CAST key stored for int-valued seasons.
+  const partyKey = value =>
+    typeof value === 'string' &&
+    value !== '' &&
+    value.toLowerCase() !== 'all' &&
+    !/[^\x00-\x7F]/.test(value)
+      ? value.replaceAll(' ', '_').toLowerCase()
+      : null
+  if (
+    filterKeys.length === 2 &&
+    filterKeys.includes('seller') &&
+    filterKeys.includes('category') &&
+    typeof query.category === 'string' &&
+    categoryCode
+  ) {
+    const sellerKey = partyKey(query.seller)
+    if (sellerKey !== null) {
+      return stmtCountLookup.get('seller_category', `${sellerKey}|${categoryCode}`)?.cnt ?? 0
+    }
+  }
+  if (
+    filterKeys.length === 2 &&
+    filterKeys.includes('season') &&
+    filterKeys.includes('buyer') &&
+    seasonOk &&
+    Number.isSafeInteger(seasonNumber) &&
+    typeof query.season === 'string' &&
+    query.season !== ''
+  ) {
+    const buyerKey = partyKey(query.buyer)
+    if (buyerKey !== null) {
+      return stmtCountLookup.get('season_buyer', `${seasonNumber}|${buyerKey}`)?.cnt ?? 0
+    }
   }
   return undefined
 }
@@ -805,7 +891,14 @@ async function streamTrades(res, sqlQuery, tot, lastUpdated) {
         ? { buyer: row[0], card_id: row[1], category: row[2], price: row[3], season: row[4], seller: row[5], timestamp: row[6], card_name: row[7] }
         : row
     )
-    if (batch.length >= 1000) await flush()
+    if (batch.length >= 1000) {
+      await flush()
+      // Yield between batches so other requests (e.g. /api/health)
+      // interleave during a large fetch instead of waiting for the
+      // whole stream; flush() above still awaits drain first, so
+      // backpressure behavior is unchanged.
+      await new Promise(resolve => setImmediate(() => resolve()))
+    }
   }
   await flush()
   res.end(`],"last_updated":${JSON.stringify(lastUpdated)}}`)
