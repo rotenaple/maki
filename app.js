@@ -129,10 +129,11 @@ function prepareCached(sql) {
 }
 
 // Materialized single-equality counts (season, category, and the
-// season+category pair) and per-day timestamp buckets. The typeof
-// guards mirror the fast paths' matching rules: only integer-valued
-// seasons, TEXT categories (counter key lowercased, like COLLATE
-// NOCASE), and numeric timestamps are counted.
+// season+category pair), per-day timestamp buckets, and per-hour
+// category/season buckets for the filtered deep seek (round 4). The
+// typeof guards mirror the fast paths' matching rules: only
+// integer-valued seasons, TEXT categories (counter key lowercased,
+// like COLLATE NOCASE), and numeric timestamps are counted.
 //
 // Maintenance is handler-side and batched (round 3): /api/insert
 // no longer relies on per-row INSERT triggers, which cost ~+156ms
@@ -140,8 +141,8 @@ function prepareCached(sql) {
 // per row, each an upsert plus a meta UPDATE). Instead the handler
 // group-aggregates the just-inserted rowid range in the same
 // transaction (applyBatchCounters below) and applies one upsert per
-// distinct season/category/season_category/day key plus a single
-// meta delta -- measured ~36% faster end-to-end at 10k rows and
+// distinct season/category/season_category/day/hour key plus a
+// single meta delta -- measured ~36% faster end-to-end at 10k rows and
 // ~50% at 100k on the fixture, with counter dumps identical to the
 // trigger version on main, edge, typed and typeless schemas. The
 // grouping CASE expressions are copied from the trigger/rebuild
@@ -178,6 +179,9 @@ db.exec(`
     kind TEXT NOT NULL, key TEXT NOT NULL, cnt INTEGER NOT NULL, PRIMARY KEY (kind, key));
   CREATE TABLE IF NOT EXISTS trade_day_buckets (
     day INTEGER PRIMARY KEY, cnt INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS trade_hour_buckets (
+    hour INTEGER NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, cnt INTEGER NOT NULL,
+    PRIMARY KEY (hour, kind, key));
   CREATE TABLE IF NOT EXISTS trade_meta (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     cnt INTEGER NOT NULL,
@@ -185,7 +189,9 @@ db.exec(`
     category_cnt INTEGER NOT NULL,
     season_category_cnt INTEGER NOT NULL,
     bucket_cnt INTEGER NOT NULL,
-    bad_ts_cnt INTEGER NOT NULL);
+    bad_ts_cnt INTEGER NOT NULL,
+    hour_category_cnt INTEGER NOT NULL DEFAULT 0,
+    hour_season_cnt INTEGER NOT NULL DEFAULT 0);
   DROP TRIGGER IF EXISTS trg_trade_counts_season;
   DROP TRIGGER IF EXISTS trg_trade_counts_category;
   DROP TRIGGER IF EXISTS trg_trade_counts_season_category;
@@ -193,6 +199,20 @@ db.exec(`
   DROP TRIGGER IF EXISTS trg_trade_meta_cnt;
   DROP TRIGGER IF EXISTS trg_trade_meta_bad_ts;
 `)
+
+// Databases created before the hour buckets existed get the two new
+// meta columns here. The -1 default is a sentinel no real sum can
+// match, so the fingerprint below always fails (and rebuilds) once
+// after migration, even if the process dies between the ALTER and
+// the rebuild -- the hour table is empty and sums to 0 at that point,
+// which a 0 default would wrongly accept as consistent.
+{
+  const metaColumns = new Set(db.prepare('PRAGMA table_info(trade_meta)').all().map(col => col.name))
+  if (!metaColumns.has('hour_category_cnt'))
+    db.exec('ALTER TABLE trade_meta ADD COLUMN hour_category_cnt INTEGER NOT NULL DEFAULT -1')
+  if (!metaColumns.has('hour_season_cnt'))
+    db.exec('ALTER TABLE trade_meta ADD COLUMN hour_season_cnt INTEGER NOT NULL DEFAULT -1')
+}
 
 // Batched counter maintenance for /api/insert (see the materialized
 // tables comment above). Prepared here, after the tables exist.
@@ -203,11 +223,11 @@ db.exec(`
 // transaction's write lock, so no other insert can interleave into
 // the range). The GROUP BY CASE keys are the old trigger guards
 // evaluated over stored rows, so affinity conversions are already
-// applied and classification matches the triggers exactly. Season
-// and day keys are selected as TEXT so absurd magnitudes (CAST
+// applied and classification matches the triggers exactly. Season,
+// day and hour keys are selected as TEXT so absurd magnitudes (CAST
 // saturating at int64 max) round-trip through JS without precision
-// loss; the day-bucket upsert binds the text back into the INTEGER
-// PRIMARY KEY column, which converts it to the exact integer.
+// loss; the day/hour-bucket upserts bind the text back into the
+// INTEGER PRIMARY KEY columns, which convert it to the exact integer.
 const stmtBatchGroups = db.prepare(`
   SELECT
     CASE WHEN typeof(season) IN ('integer', 'real') AND season = CAST(season AS INTEGER)
@@ -215,23 +235,29 @@ const stmtBatchGroups = db.prepare(`
     CASE WHEN typeof(category) = 'text' THEN lower(category) END AS c,
     CASE WHEN typeof(timestamp) IN ('integer', 'real')
       THEN CAST(CAST(timestamp / 86400 AS INTEGER) AS TEXT) END AS d,
+    CASE WHEN typeof(timestamp) IN ('integer', 'real')
+      THEN CAST(CAST(timestamp / 3600 AS INTEGER) AS TEXT) END AS h,
     CASE WHEN timestamp IS NOT NULL AND typeof(timestamp) NOT IN ('integer', 'real')
       THEN 1 ELSE 0 END AS bad,
     COUNT(*) AS cnt
   FROM trades
   WHERE rowid BETWEEN ? AND ?
-  GROUP BY 1, 2, 3, 4`)
+  GROUP BY 1, 2, 3, 4, 5`)
 const stmtUpsertCount = db.prepare(`
   INSERT INTO trade_counts (kind, key, cnt) VALUES (?, ?, ?)
   ON CONFLICT (kind, key) DO UPDATE SET cnt = cnt + excluded.cnt`)
 const stmtUpsertBucket = db.prepare(`
   INSERT INTO trade_day_buckets (day, cnt) VALUES (?, ?)
   ON CONFLICT (day) DO UPDATE SET cnt = cnt + excluded.cnt`)
+const stmtUpsertHourBucket = db.prepare(`
+  INSERT INTO trade_hour_buckets (hour, kind, key, cnt) VALUES (?, ?, ?, ?)
+  ON CONFLICT (hour, kind, key) DO UPDATE SET cnt = cnt + excluded.cnt`)
 const stmtMetaDelta = db.prepare(`
   UPDATE trade_meta
   SET cnt = cnt + ?, season_cnt = season_cnt + ?, category_cnt = category_cnt + ?,
       season_category_cnt = season_category_cnt + ?, bucket_cnt = bucket_cnt + ?,
-      bad_ts_cnt = bad_ts_cnt + ?
+      bad_ts_cnt = bad_ts_cnt + ?, hour_category_cnt = hour_category_cnt + ?,
+      hour_season_cnt = hour_season_cnt + ?
   WHERE id = 1`)
 
 function applyBatchCounters(firstRowid, lastRowid, insertedCount) {
@@ -239,11 +265,15 @@ function applyBatchCounters(firstRowid, lastRowid, insertedCount) {
   const categoryMap = new Map()
   const seasonCategoryMap = new Map()
   const dayMap = new Map()
+  const hourCategoryMap = new Map()
+  const hourSeasonMap = new Map()
   let seasonTot = 0
   let categoryTot = 0
   let seasonCategoryTot = 0
   let bucketTot = 0
   let badTsTot = 0
+  let hourCategoryTot = 0
+  let hourSeasonTot = 0
   for (const g of stmtBatchGroups.all(firstRowid, lastRowid)) {
     if (g.s !== null) {
       const key = String(g.s)
@@ -263,27 +293,47 @@ function applyBatchCounters(firstRowid, lastRowid, insertedCount) {
       dayMap.set(g.d, (dayMap.get(g.d) ?? 0) + g.cnt)
       bucketTot += g.cnt
     }
+    if (g.h !== null && g.c !== null) {
+      const mapKey = `${g.h}|${g.c}`
+      const entry = hourCategoryMap.get(mapKey)
+      if (entry) entry.cnt += g.cnt
+      else hourCategoryMap.set(mapKey, { hour: g.h, key: g.c, cnt: g.cnt })
+      hourCategoryTot += g.cnt
+    }
+    if (g.h !== null && g.s !== null) {
+      const mapKey = `${g.h}|${g.s}`
+      const entry = hourSeasonMap.get(mapKey)
+      if (entry) entry.cnt += g.cnt
+      else hourSeasonMap.set(mapKey, { hour: g.h, key: String(g.s), cnt: g.cnt })
+      hourSeasonTot += g.cnt
+    }
     if (g.bad === 1) badTsTot += g.cnt
   }
   for (const [key, cnt] of seasonMap) stmtUpsertCount.run('season', key, cnt)
   for (const [key, cnt] of categoryMap) stmtUpsertCount.run('category', key, cnt)
   for (const [key, cnt] of seasonCategoryMap) stmtUpsertCount.run('season_category', key, cnt)
   for (const [day, cnt] of dayMap) stmtUpsertBucket.run(day, cnt)
-  stmtMetaDelta.run(insertedCount, seasonTot, categoryTot, seasonCategoryTot, bucketTot, badTsTot)
+  for (const { hour, key, cnt } of hourCategoryMap.values()) stmtUpsertHourBucket.run(hour, 'category', key, cnt)
+  for (const { hour, key, cnt } of hourSeasonMap.values()) stmtUpsertHourBucket.run(hour, 'season', key, cnt)
+  stmtMetaDelta.run(
+    insertedCount, seasonTot, categoryTot, seasonCategoryTot, bucketTot, badTsTot, hourCategoryTot, hourSeasonTot
+  )
 }
 
 function rebuildMaterialized() {
-  // Single trades scan: group by (valid season, lowercased text category,
-  // day bucket, bad-timestamp flag) into a temp table, then derive every
-  // counter, bucket, and meta total from those groups. The CASE keys
-  // mirror the old per-kind guards exactly: a row failing a guard lands
-  // in the NULL group for that dimension and is excluded only from the
-  // kinds whose guard it fails (e.g. a TEXT season still counts toward
-  // its category and bucket). Measured ~2x faster than the previous
-  // ten-scan populate at 2M rows; dump-identical on main + edge fixtures.
+  // Single trades scan: group by (valid season, lowercased text
+  // category, day bucket, hour bucket, bad-timestamp flag) into a
+  // temp table, then derive every counter, bucket, and meta total
+  // from those groups. The CASE keys mirror the old per-kind guards
+  // exactly: a row failing a guard lands in the NULL group for that
+  // dimension and is excluded only from the kinds whose guard it
+  // fails (e.g. a TEXT season still counts toward its category and
+  // bucket). Measured ~2x faster than the previous ten-scan
+  // populate at 2M rows; dump-identical on main + edge fixtures.
   db.exec(`
     DELETE FROM trade_counts;
     DELETE FROM trade_day_buckets;
+    DELETE FROM trade_hour_buckets;
     DROP TABLE IF EXISTS temp._rebuild_grp;
     CREATE TEMP TABLE _rebuild_grp AS
     SELECT
@@ -292,11 +342,13 @@ function rebuildMaterialized() {
       CASE WHEN typeof(category) = 'text' THEN lower(category) END AS c,
       CASE WHEN typeof(timestamp) IN ('integer', 'real')
         THEN CAST(timestamp / 86400 AS INTEGER) END AS d,
+      CASE WHEN typeof(timestamp) IN ('integer', 'real')
+        THEN CAST(timestamp / 3600 AS INTEGER) END AS h,
       CASE WHEN timestamp IS NOT NULL AND typeof(timestamp) NOT IN ('integer', 'real')
         THEN 1 ELSE 0 END AS bad,
       COUNT(*) AS cnt
     FROM trades
-    GROUP BY 1, 2, 3, 4;
+    GROUP BY 1, 2, 3, 4, 5;
     INSERT INTO trade_counts (kind, key, cnt)
       SELECT 'season', CAST(s AS TEXT), SUM(cnt) FROM _rebuild_grp WHERE s IS NOT NULL GROUP BY s;
     INSERT INTO trade_counts (kind, key, cnt)
@@ -306,15 +358,24 @@ function rebuildMaterialized() {
       WHERE s IS NOT NULL AND c IS NOT NULL GROUP BY s, c;
     INSERT INTO trade_day_buckets (day, cnt)
       SELECT d, SUM(cnt) FROM _rebuild_grp WHERE d IS NOT NULL GROUP BY d;
+    INSERT INTO trade_hour_buckets (hour, kind, key, cnt)
+      SELECT h, 'category', c, SUM(cnt) FROM _rebuild_grp
+      WHERE h IS NOT NULL AND c IS NOT NULL GROUP BY h, c;
+    INSERT INTO trade_hour_buckets (hour, kind, key, cnt)
+      SELECT h, 'season', CAST(s AS TEXT), SUM(cnt) FROM _rebuild_grp
+      WHERE h IS NOT NULL AND s IS NOT NULL GROUP BY h, s;
     INSERT OR REPLACE INTO trade_meta
-      (id, cnt, season_cnt, category_cnt, season_category_cnt, bucket_cnt, bad_ts_cnt)
+      (id, cnt, season_cnt, category_cnt, season_category_cnt, bucket_cnt, bad_ts_cnt,
+       hour_category_cnt, hour_season_cnt)
     SELECT 1,
       (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp),
       (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE s IS NOT NULL),
       (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE c IS NOT NULL),
       (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE s IS NOT NULL AND c IS NOT NULL),
       (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE d IS NOT NULL),
-      (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE bad = 1);
+      (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE bad = 1),
+      (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE h IS NOT NULL AND c IS NOT NULL),
+      (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE h IS NOT NULL AND s IS NOT NULL);
     DROP TABLE temp._rebuild_grp;
   `)
 }
@@ -327,7 +388,9 @@ function rebuildMaterialized() {
 // in either direction.
 function metaFingerprintConsistent() {
   const meta = db
-    .prepare('SELECT cnt, season_cnt, category_cnt, season_category_cnt, bucket_cnt FROM trade_meta WHERE id = 1')
+    .prepare(
+      'SELECT cnt, season_cnt, category_cnt, season_category_cnt, bucket_cnt, hour_category_cnt, hour_season_cnt FROM trade_meta WHERE id = 1'
+    )
     .get()
   if (!meta) return false
   const sum = sql => db.prepare(sql).get().n
@@ -339,7 +402,11 @@ function metaFingerprintConsistent() {
       sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_counts WHERE kind = 'category'`) &&
     meta.season_category_cnt ===
       sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_counts WHERE kind = 'season_category'`) &&
-    meta.bucket_cnt === sum('SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_day_buckets')
+    meta.bucket_cnt === sum('SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_day_buckets') &&
+    meta.hour_category_cnt ===
+      sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_hour_buckets WHERE kind = 'category'`) &&
+    meta.hour_season_cnt ===
+      sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_hour_buckets WHERE kind = 'season'`)
   )
 }
 
@@ -351,6 +418,22 @@ if (!metaFingerprintConsistent()) rebuildMaterialized()
 // reconcile instead of a typeof scan over trades.
 const metaAfterReconcile = db.prepare('SELECT bad_ts_cnt FROM trade_meta WHERE id = 1').get()
 const timestampsNumeric = !!metaAfterReconcile && metaAfterReconcile.bad_ts_cnt === 0
+
+// The filtered deep seek (below) is stricter: NULL timestamps are
+// absent from the hour buckets but sort after every numeric value
+// in TIMESTAMP DESC (and before them in ASC), so a page crossing
+// from the numeric tail into NULL-timestamp rows would come back
+// with only its numeric prefix. Requiring no bad and no NULL
+// timestamps (cnt - numeric bucket total - bad = NULL count, all
+// maintained by the insert handler) makes the hour buckets
+// partition every row. Read fresh from meta per request so a
+// deviant API batch of TEXT/NULL timestamps disables the seek
+// immediately instead of at the next restart.
+const stmtMetaSeekGate = db.prepare('SELECT cnt, bucket_cnt, bad_ts_cnt FROM trade_meta WHERE id = 1')
+function timestampsClean() {
+  const meta = stmtMetaSeekGate.get()
+  return !!meta && meta.bad_ts_cnt === 0 && meta.cnt - meta.bucket_cnt - meta.bad_ts_cnt === 0
+}
 
 const app = express()
 app.set('trust proxy', 1)
@@ -404,6 +487,33 @@ const stmtBucketSeek = db.prepare(`
 const stmtBoundaryRow = db.prepare(`
   SELECT timestamp AS ts, rowid AS rid FROM trades
   WHERE timestamp >= ? AND timestamp < ? ORDER BY timestamp DESC, rowid DESC LIMIT 1 OFFSET ?`)
+// Streamed (not windowed) cumulative seek: a per-key hour series
+// runs to ~70k rows at an 8-year span, and a SUM() OVER window must
+// visit every one of them (~39ms measured on a synthetic 491k-row
+// bucket table), while the PRIMARY KEY already orders rows by hour
+// so a JS accumulation can stop at the boundary hour (0.08ms at
+// offset 10000, ~1ms at 200000, ~15ms within 4% of the key total
+// on the same synthetic table; no extra index needed).
+const stmtHourBucketStreamDesc = db.prepare(`
+  SELECT hour, cnt FROM trade_hour_buckets WHERE kind = ? AND key = ? ORDER BY hour DESC`)
+const stmtHourBucketStreamAsc = db.prepare(`
+  SELECT hour, cnt FROM trade_hour_buckets WHERE kind = ? AND key = ? ORDER BY hour ASC`)
+const stmtHourBoundaryCategory = db.prepare(`
+  SELECT timestamp AS ts, rowid AS rid FROM trades
+  WHERE +category COLLATE NOCASE = ? AND timestamp >= ? AND timestamp < ?
+  ORDER BY timestamp DESC, rowid DESC LIMIT 1 OFFSET ?`)
+const stmtHourBoundarySeason = db.prepare(`
+  SELECT timestamp AS ts, rowid AS rid FROM trades
+  WHERE +season = ? AND timestamp >= ? AND timestamp < ?
+  ORDER BY timestamp DESC, rowid DESC LIMIT 1 OFFSET ?`)
+const stmtHourBoundaryCategoryAsc = db.prepare(`
+  SELECT timestamp AS ts, rowid AS rid FROM trades
+  WHERE +category COLLATE NOCASE = ? AND timestamp >= ? AND timestamp < ?
+  ORDER BY timestamp ASC, rowid ASC LIMIT 1 OFFSET ?`)
+const stmtHourBoundarySeasonAsc = db.prepare(`
+  SELECT timestamp AS ts, rowid AS rid FROM trades
+  WHERE +season = ? AND timestamp >= ? AND timestamp < ?
+  ORDER BY timestamp ASC, rowid ASC LIMIT 1 OFFSET ?`)
 
 function fastCount(query) {
   const filterKeys = Object.keys(query).filter(key => validParameters.includes(key))
@@ -426,6 +536,34 @@ function fastCount(query) {
   return undefined
 }
 
+// Canonical TIMESTAMP paging shared by both deep seeks (the
+// filtered seek also allows ASC, via allowAsc). Anything parse()
+// would interpret differently (odd limit/page/offset formats,
+// other sort columns/orders) returns null here so the caller
+// falls through to parse() unchanged.
+function deepPaging(query, allowAsc = false) {
+  if (query.sortval && String(query.sortval).toUpperCase() !== 'TIMESTAMP') return null
+  let asc = false
+  if (query.sortorder) {
+    const sortOrder = String(query.sortorder).toUpperCase()
+    if (sortOrder === 'ASC' && allowAsc) asc = true
+    else if (sortOrder !== 'DESC') return null
+  }
+  const limitStr = query.limit ?? '50'
+  const pageStr = query.page ?? '1'
+  if (!/^\d+$/.test(limitStr) || !/^\d+$/.test(pageStr)) return null
+  const limit = Number(limitStr)
+  if (limit < 1) return null
+  let offset
+  if (query.offset !== undefined) {
+    if (!/^\d+$/.test(query.offset)) return null
+    offset = Number(query.offset)
+  } else {
+    offset = (Number(pageStr) - 1) * limit
+  }
+  return { limit, offset, asc }
+}
+
 // Deep unfiltered TIMESTAMP DESC pages (offset >= 100000) would
 // otherwise step the timestamp index through every skipped row.
 // Seek via day buckets to the exact boundary row, then stream from
@@ -439,21 +577,8 @@ function deepPageOffset(query) {
       return null
     }
   }
-  if (query.sortval && String(query.sortval).toUpperCase() !== 'TIMESTAMP') return null
-  if (query.sortorder && String(query.sortorder).toUpperCase() !== 'DESC') return null
-  const limitStr = query.limit ?? '50'
-  const pageStr = query.page ?? '1'
-  if (!/^\d+$/.test(limitStr) || !/^\d+$/.test(pageStr)) return null
-  const limit = Number(limitStr)
-  if (limit < 1) return null
-  let offset
-  if (query.offset !== undefined) {
-    if (!/^\d+$/.test(query.offset)) return null
-    offset = Number(query.offset)
-  } else {
-    offset = (Number(pageStr) - 1) * limit
-  }
-  return offset >= 100000 ? { limit, offset } : null
+  const paging = deepPaging(query)
+  return paging && paging.offset >= 100000 ? paging : null
 }
 
 function deepSeekPage(limit, offset) {
@@ -468,6 +593,97 @@ function deepSeekPage(limit, offset) {
       boundary.rid
     )
   )
+}
+
+// Deep single-filter TIMESTAMP pages (DESC, and ASC by the
+// symmetric stream/boundary/main forms): parse() streams the
+// timestamp index and table-lookups every skipped row to test the
+// filter (~1.4s at offset 200k for category=rare on the 2M local
+// fixture; ~65ms already at offset 10000), where the unfiltered
+// seek above does not apply. The hour-bucket seek mirrors it
+// per (kind, key): cumulative buckets to the boundary hour, the
+// boundary row within (filter, hour) via the timestamp index, then
+// the page from the boundary row with the same +filter forms
+// parse() emits for bounded queries, so the plan and tie order
+// (timestamp index scan, rowid DESC within a timestamp for DESC,
+// rowid ASC for ASC) are unchanged. The gate is deliberately
+// narrower than parse():
+// exactly one valid filter parameter, a category that normalizes
+// to a known code (the fastCount normalization) or a season whose
+// Number() is an integer (parse()'s bind), string-typed filter
+// and sort values only (arrays keep parse()'s existing errors), plus the
+// shared canonical paging above. Anything else -- invalid or
+// 'all' categories, non-integer seasons, extra filters, odd
+// page/limit/offset formats -- returns null and parse() runs
+// exactly as before. Offset threshold 5000: measured parse()
+// cost on the fixture is ~46ms at offset 5000 (10-13ms at 1000,
+// <1ms at 100) while the seek's bucket stream stops within the
+// first few hours at small offsets and the whole seek stays
+// ~1-2ms, so 5000 is where parse() crosses the ~50ms range the
+// seek exists to avoid.
+const FILTERED_DEEP_MIN_OFFSET = 5000
+function deepFilteredPageOffset(query) {
+  if (!timestampsClean()) return null
+  const filterKeys = []
+  for (const key of Object.keys(query)) {
+    if (validParameters.includes(key)) filterKeys.push(key)
+    else if (!['page', 'limit', 'sortval', 'sortorder', 'offset'].includes(key)) return null
+  }
+  if (filterKeys.length !== 1) return null
+  let kind, key, seasonNumber
+  if (filterKeys[0] === 'category') {
+    if (typeof query.category !== 'string') return null
+    const normalized = query.category.toLowerCase().replaceAll(' ', '-')
+    if (!tradeCategories.includes(normalized)) return null
+    kind = 'category'
+    key = normalized === 'ultra-rare' ? 'ur' : normalized[0]
+  } else if (filterKeys[0] === 'season') {
+    if (typeof query.season !== 'string' || query.season === '') return null
+    seasonNumber = Number(query.season)
+    if (!Number.isInteger(seasonNumber)) return null
+    kind = 'season'
+    key = String(seasonNumber)
+  } else {
+    return null
+  }
+  // deepPaging coerces sort values via String() (shared with the
+  // unfiltered seek); for the filtered shapes require real strings
+  // so repeated-parameter arrays keep parse()'s existing errors.
+  if (query.sortval !== undefined && typeof query.sortval !== 'string') return null
+  if (query.sortorder !== undefined && typeof query.sortorder !== 'string') return null
+  const paging = deepPaging(query, true)
+  return paging && paging.offset >= FILTERED_DEEP_MIN_OFFSET ? { ...paging, kind, key, seasonNumber } : null
+}
+
+function deepSeekFilteredPage({ limit, offset, kind, key, seasonNumber, asc }) {
+  let bucket = null
+  let beforeCnt = 0
+  for (const row of (asc ? stmtHourBucketStreamAsc : stmtHourBucketStreamDesc).iterate(kind, key)) {
+    if (beforeCnt + row.cnt > offset) {
+      bucket = { hour: row.hour, before_cnt: beforeCnt }
+      break
+    }
+    beforeCnt += row.cnt
+  }
+  // A negative boundary hour falls back: the truncating CAST hour
+  // groups negative timestamps below the [hour*3600, +3600) range
+  // the boundary query scans. Hour 0 needs care by direction: DESC
+  // stays exact (its positive segment sorts first within the hour,
+  // and a within-offset past the positive rows finds no boundary
+  // row and falls back), but ASC sorts hour 0's negative segment
+  // first, which the [0, 3600) boundary range would misread as its
+  // positive rows -- so ASC falls back for hour 0 as well.
+  if (!bucket || bucket.hour < 0 || (asc && bucket.hour === 0)) return null
+  const hourStart = bucket.hour * 3600
+  const within = offset - bucket.before_cnt
+  const boundary =
+    kind === 'category'
+      ? (asc ? stmtHourBoundaryCategoryAsc : stmtHourBoundaryCategory).get(key, hourStart, hourStart + 3600, within)
+      : (asc ? stmtHourBoundarySeasonAsc : stmtHourBoundarySeason).get(seasonNumber, hourStart, hourStart + 3600, within)
+  if (!boundary) return null
+  const filterSql = kind === 'category' ? '+category COLLATE NOCASE = (?)' : '+season = (?)'
+  const sql = `SELECT * FROM trades WHERE ${filterSql} AND (timestamp, rowid) ${asc ? '>=' : '<='} (?,?) ORDER BY TIMESTAMP ${asc ? 'ASC' : 'DESC'} LIMIT ${limit} OFFSET 0`
+  return convertTime(prepareCached(sql).all(kind === 'category' ? key : seasonNumber, boundary.ts, boundary.rid))
 }
 
 // Result cache for tradestotal shapes the materialized counters do
@@ -651,6 +867,10 @@ app.get('/api/trades-paginated', limiter, async (req, res) => {
     let data = null
     const deep = deepPageOffset(req.query)
     if (deep) data = deepSeekPage(deep.limit, deep.offset)
+    if (!data) {
+      const filteredDeep = deepFilteredPageOffset(req.query)
+      if (filteredDeep) data = deepSeekFilteredPage(filteredDeep)
+    }
     if (!data) {
       const sqlQuery = parse(req.query, 50, page)
       data = convertTime(prepareCached(sqlQuery[0]).all(...sqlQuery[1]))
