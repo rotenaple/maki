@@ -38,12 +38,6 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_trades_category ON trades (category COLLATE NOCASE);
   CREATE INDEX IF NOT EXISTS idx_trades_season ON trades (season);
   CREATE INDEX IF NOT EXISTS idx_trades_price ON trades (price);
-  CREATE INDEX IF NOT EXISTS idx_trades_card_timestamp ON trades (card_id, timestamp);
-  CREATE INDEX IF NOT EXISTS idx_trades_category_timestamp ON trades (category COLLATE NOCASE, timestamp);
-  CREATE INDEX IF NOT EXISTS idx_trades_season_timestamp ON trades (season, timestamp);
-  CREATE INDEX IF NOT EXISTS idx_trades_price_timestamp ON trades (price, timestamp);
-  CREATE INDEX IF NOT EXISTS idx_trades_timestamp_cover ON trades (timestamp DESC, buyer, seller, card_id, category, price, season, card_name);
-  CREATE INDEX IF NOT EXISTS idx_trades_buyer_cover ON trades (buyer COLLATE NOCASE, timestamp DESC, seller, card_id, category, price, season, card_name);
 `)
 
 const stmts = {
@@ -120,43 +114,87 @@ function prepareCached(sql) {
 }
 
 // Materialized single-equality counts (season, category, and the
-// season+category pair) and per-day
-// timestamp buckets, maintained by triggers on trades so they stay
-// current without handler changes. Rebuilt at startup whenever the
-// stored sums disagree with the trades table (e.g. after the DB
-// file was edited externally). The typeof guards mirror the fast
-// paths' matching rules: only integer-valued seasons, TEXT
-// categories (counter key lowercased, like COLLATE NOCASE), and
-// numeric timestamps are counted.
+// season+category pair) and per-day timestamp buckets, maintained
+// by INSERT triggers on trades so they stay current without handler
+// changes. The typeof guards mirror the fast paths' matching rules:
+// only integer-valued seasons, TEXT categories (counter key
+// lowercased, like COLLATE NOCASE), and numeric timestamps are
+// counted.
+//
+// trade_meta is a one-row fingerprint (id = 1): total row count,
+// the totals the counters/buckets should sum to, and the count of
+// non-NULL non-numeric timestamps. The same triggers increment it
+// alongside the counters, and rebuildMaterialized() resets it from
+// the aggregates it rebuilds from. Startup reconciles by comparing
+// meta against COUNT(*) on trades and SUM(cnt) over the small
+// materialized tables only -- no typeof scans over trades.
+//
+// Limitation (same class as the Go port's fingerprint): an external
+// UPDATE that changes values without changing the row count does
+// not move cnt or any counter sum, so it can desync meta/counters
+// undetected (e.g. season 'x' -> 5, or a numeric timestamp -> TEXT).
+// The dataset is append-only, and external DELETEs/INSERTs are
+// still caught: a DELETE leaves meta.cnt ahead of COUNT(*), and an
+// INSERT through any connection fires the triggers.
+//
+// Triggers are DROP+CREATE (not IF NOT EXISTS) so a database
+// created by pre-meta code gets the meta-maintaining bodies here.
 db.exec(`
   CREATE TABLE IF NOT EXISTS trade_counts (
     kind TEXT NOT NULL, key TEXT NOT NULL, cnt INTEGER NOT NULL, PRIMARY KEY (kind, key));
   CREATE TABLE IF NOT EXISTS trade_day_buckets (
     day INTEGER PRIMARY KEY, cnt INTEGER NOT NULL);
-  CREATE TRIGGER IF NOT EXISTS trg_trade_counts_season AFTER INSERT ON trades
+  CREATE TABLE IF NOT EXISTS trade_meta (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    cnt INTEGER NOT NULL,
+    season_cnt INTEGER NOT NULL,
+    category_cnt INTEGER NOT NULL,
+    season_category_cnt INTEGER NOT NULL,
+    bucket_cnt INTEGER NOT NULL,
+    bad_ts_cnt INTEGER NOT NULL);
+  DROP TRIGGER IF EXISTS trg_trade_counts_season;
+  CREATE TRIGGER trg_trade_counts_season AFTER INSERT ON trades
   WHEN typeof(NEW.season) IN ('integer', 'real') AND NEW.season = CAST(NEW.season AS INTEGER)
   BEGIN
     INSERT INTO trade_counts (kind, key, cnt) VALUES ('season', CAST(CAST(NEW.season AS INTEGER) AS TEXT), 1)
     ON CONFLICT (kind, key) DO UPDATE SET cnt = cnt + 1;
+    UPDATE trade_meta SET season_cnt = season_cnt + 1 WHERE id = 1;
   END;
-  CREATE TRIGGER IF NOT EXISTS trg_trade_counts_category AFTER INSERT ON trades
+  DROP TRIGGER IF EXISTS trg_trade_counts_category;
+  CREATE TRIGGER trg_trade_counts_category AFTER INSERT ON trades
   WHEN typeof(NEW.category) = 'text'
   BEGIN
     INSERT INTO trade_counts (kind, key, cnt) VALUES ('category', lower(NEW.category), 1)
     ON CONFLICT (kind, key) DO UPDATE SET cnt = cnt + 1;
+    UPDATE trade_meta SET category_cnt = category_cnt + 1 WHERE id = 1;
   END;
-  CREATE TRIGGER IF NOT EXISTS trg_trade_counts_season_category AFTER INSERT ON trades
+  DROP TRIGGER IF EXISTS trg_trade_counts_season_category;
+  CREATE TRIGGER trg_trade_counts_season_category AFTER INSERT ON trades
   WHEN typeof(NEW.season) IN ('integer', 'real') AND NEW.season = CAST(NEW.season AS INTEGER) AND typeof(NEW.category) = 'text'
   BEGIN
     INSERT INTO trade_counts (kind, key, cnt)
     VALUES ('season_category', CAST(CAST(NEW.season AS INTEGER) AS TEXT) || '|' || lower(NEW.category), 1)
     ON CONFLICT (kind, key) DO UPDATE SET cnt = cnt + 1;
+    UPDATE trade_meta SET season_category_cnt = season_category_cnt + 1 WHERE id = 1;
   END;
-  CREATE TRIGGER IF NOT EXISTS trg_trade_day_buckets AFTER INSERT ON trades
+  DROP TRIGGER IF EXISTS trg_trade_day_buckets;
+  CREATE TRIGGER trg_trade_day_buckets AFTER INSERT ON trades
   WHEN typeof(NEW.timestamp) IN ('integer', 'real')
   BEGIN
     INSERT INTO trade_day_buckets (day, cnt) VALUES (CAST(NEW.timestamp / 86400 AS INTEGER), 1)
     ON CONFLICT (day) DO UPDATE SET cnt = cnt + 1;
+    UPDATE trade_meta SET bucket_cnt = bucket_cnt + 1 WHERE id = 1;
+  END;
+  DROP TRIGGER IF EXISTS trg_trade_meta_cnt;
+  CREATE TRIGGER trg_trade_meta_cnt AFTER INSERT ON trades
+  BEGIN
+    UPDATE trade_meta SET cnt = cnt + 1 WHERE id = 1;
+  END;
+  DROP TRIGGER IF EXISTS trg_trade_meta_bad_ts;
+  CREATE TRIGGER trg_trade_meta_bad_ts AFTER INSERT ON trades
+  WHEN NEW.timestamp IS NOT NULL AND typeof(NEW.timestamp) NOT IN ('integer', 'real')
+  BEGIN
+    UPDATE trade_meta SET bad_ts_cnt = bad_ts_cnt + 1 WHERE id = 1;
   END;
 `)
 
@@ -180,32 +218,49 @@ function rebuildMaterialized() {
       SELECT CAST(timestamp / 86400 AS INTEGER), COUNT(*) FROM trades
       WHERE typeof(timestamp) IN ('integer', 'real')
       GROUP BY 1;
+    INSERT OR REPLACE INTO trade_meta
+      (id, cnt, season_cnt, category_cnt, season_category_cnt, bucket_cnt, bad_ts_cnt)
+    SELECT 1,
+      (SELECT COUNT(*) FROM trades),
+      (SELECT COUNT(*) FROM trades WHERE typeof(season) IN ('integer', 'real') AND season = CAST(season AS INTEGER)),
+      (SELECT COUNT(*) FROM trades WHERE typeof(category) = 'text'),
+      (SELECT COUNT(*) FROM trades WHERE typeof(season) IN ('integer', 'real') AND season = CAST(season AS INTEGER) AND typeof(category) = 'text'),
+      (SELECT COUNT(*) FROM trades WHERE typeof(timestamp) IN ('integer', 'real')),
+      (SELECT COUNT(*) FROM trades WHERE timestamp IS NOT NULL AND typeof(timestamp) NOT IN ('integer', 'real'));
   `)
 }
 
-function materializedConsistent() {
+// Fingerprint check: meta (maintained by the INSERT triggers)
+// must agree with COUNT(*) and with the sums of the materialized
+// tables. Any external DELETE, or an INSERT that bypassed the
+// triggers, desyncs meta.cnt vs COUNT(*) and forces a rebuild;
+// the *_cnt fields catch counter/meta drift in either direction.
+function metaFingerprintConsistent() {
+  const meta = db
+    .prepare('SELECT cnt, season_cnt, category_cnt, season_category_cnt, bucket_cnt FROM trade_meta WHERE id = 1')
+    .get()
+  if (!meta) return false
   const sum = sql => db.prepare(sql).get().n
   return (
-    sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_counts WHERE kind = 'season'`) ===
-      sum(`SELECT COUNT(*) AS n FROM trades WHERE typeof(season) IN ('integer', 'real') AND season = CAST(season AS INTEGER)`) &&
-    sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_counts WHERE kind = 'category'`) ===
-      sum(`SELECT COUNT(*) AS n FROM trades WHERE typeof(category) = 'text'`) &&
-    sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_counts WHERE kind = 'season_category'`) ===
-      sum(`SELECT COUNT(*) AS n FROM trades WHERE typeof(season) IN ('integer', 'real') AND season = CAST(season AS INTEGER) AND typeof(category) = 'text'`) &&
-    sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_day_buckets`) ===
-      sum(`SELECT COUNT(*) AS n FROM trades WHERE typeof(timestamp) IN ('integer', 'real')`)
+    meta.cnt === sum('SELECT COUNT(*) AS n FROM trades') &&
+    meta.season_cnt ===
+      sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_counts WHERE kind = 'season'`) &&
+    meta.category_cnt ===
+      sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_counts WHERE kind = 'category'`) &&
+    meta.season_category_cnt ===
+      sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_counts WHERE kind = 'season_category'`) &&
+    meta.bucket_cnt === sum('SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_day_buckets')
   )
 }
 
-if (!materializedConsistent()) rebuildMaterialized()
+if (!metaFingerprintConsistent()) rebuildMaterialized()
 
 // The bucket deep-seek assumes every non-NULL timestamp is numeric
 // (TEXT timestamps sort before numbers in DESC order and would
-// invalidate bucket boundaries). Checked once at startup.
-const timestampsNumeric =
-  db
-    .prepare(`SELECT COUNT(*) AS n FROM trades WHERE timestamp IS NOT NULL AND typeof(timestamp) NOT IN ('integer', 'real')`)
-    .get().n === 0
+// invalidate bucket boundaries). Taken from the fingerprint after
+// reconcile instead of a typeof scan over trades.
+const metaAfterReconcile = db.prepare('SELECT bad_ts_cnt FROM trade_meta WHERE id = 1').get()
+const timestampsNumeric = !!metaAfterReconcile && metaAfterReconcile.bad_ts_cnt === 0
 
 const app = express()
 app.set('trust proxy', 1)
