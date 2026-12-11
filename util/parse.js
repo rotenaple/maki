@@ -17,6 +17,10 @@ export function parse(params, limit, page, method) {
   const queryParams = []
   const sqlConditions = []
   const categories = ['common', 'uncommon', 'rare', 'ultra-rare', 'epic', 'legendary']
+  // Bounded queries stream the timestamp index (see deep seeks in app.js).
+  const requestedLimit = params.limit !== undefined ? parseInt(params.limit, 10) : NaN
+  const effectiveLimit = Number.isFinite(requestedLimit) ? requestedLimit : parseInt(limit) ? limit : 1000
+  const boundedQuery = method !== 'count' && effectiveLimit >= 0
   keys.forEach(param => {
     if (!validParameters.includes(param) && !apiParameters.includes(param)) {
       throw new Error('Invalid parameter ' + param)
@@ -28,12 +32,12 @@ export function parse(params, limit, page, method) {
         if (categories.includes(params['category'].toLowerCase().replaceAll(' ', '-'))) {
           paramValue =
             params['category'].toLowerCase().replaceAll(' ', '-') === 'ultra-rare' ? 'ur' : params['category'][0]
-          sqlConditions.push(`category COLLATE NOCASE = (?)`)
+          sqlConditions.push(boundedQuery ? `+category COLLATE NOCASE = (?)` : `category COLLATE NOCASE = (?)`)
         }
       } else if (param === 'minprice') {
         sqlConditions.push(`price >= (?)`)
       } else if (param === 'maxprice') {
-        sqlConditions.push(`price <= (?)`)
+        sqlConditions.push(boundedQuery ? `+price <= CAST((?) AS NUMERIC)` : `price <= (?)`)
       } else if (param === 'beforetime') {
         const dateObject = new Date(params.beforetime)
         paramValue = Math.floor(dateObject.getTime() / 1000).toString()
@@ -48,7 +52,7 @@ export function parse(params, limit, page, method) {
           column === 'card_id'
             ? `${column} = (?)`
             : column === 'season' || column === 'price'
-              ? `+${column} = (?)`
+              ? `${method === 'count' ? '' : '+'}${column} = (?)`
               : `${column} COLLATE NOCASE = (?)`
         )
       }
