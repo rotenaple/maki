@@ -12,7 +12,7 @@ const validParameters = [
   'sincetime',
 ]
 
-export function parse(params, limit, page, method) {
+export function parse(params, limit, page, method, knownPrices) {
   const keys = Object.keys(params)
   const queryParams = []
   const sqlConditions = []
@@ -33,6 +33,15 @@ export function parse(params, limit, page, method) {
           paramValue =
             params['category'].toLowerCase().replaceAll(' ', '-') === 'ultra-rare' ? 'ur' : params['category'][0]
           sqlConditions.push(boundedQuery ? `+category COLLATE NOCASE = (?)` : `category COLLATE NOCASE = (?)`)
+        }
+      } else if (param === 'price' && knownPrices && String(params[param]).toLowerCase() !== 'all') {
+        const centsValue = Number(params[param]) * 100
+        const cents = Math.round(centsValue)
+        if (Number.isFinite(centsValue) && Math.abs(centsValue - cents) < 1e-6 && knownPrices.has(cents)) {
+          sqlConditions.push(method === 'count' ? `price = (?)` : `+price = (?)`)
+        } else {
+          sqlConditions.push(`1 = 0`)
+          paramValue = 'all'
         }
       } else if (param === 'minprice') {
         sqlConditions.push(`price >= (?)`)

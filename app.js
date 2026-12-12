@@ -400,6 +400,11 @@ if (!metaFingerprintConsistent()) {
   rebuildMaterialized()
 }
 
+// Exact-price short-circuit set, rebuilt with the counters at startup.
+const knownPriceCents = new Set(
+  db.prepare("SELECT CAST(key AS INTEGER) AS cents FROM trade_counts WHERE kind = 'price'").all().map(row => row.cents)
+)
+
 // Deep seeks assume no non-NULL TEXT timestamps (read from meta).
 const metaAfterReconcile = db.prepare('SELECT bad_ts_cnt FROM trade_meta WHERE id = 1').get()
 const timestampsNumeric = !!metaAfterReconcile && metaAfterReconcile.bad_ts_cnt === 0
@@ -884,7 +889,7 @@ app.get('/api/tradestotal', limiter, async (req, res) => {
       delete queryParameters.category
     }
     const page = queryParameters.page ? parseInt(queryParameters.page) + 1 : 1
-    const sqlQuery = parse(queryParameters, 50, page, 'count')
+    const sqlQuery = parse(queryParameters, 50, page, 'count', knownPriceCents)
     const newestRecord = stmts.newestRecord.get()
     let tot = fastCount(req.query)
     if (tot === undefined) {
@@ -939,7 +944,7 @@ app.get('/api/trades-paginated', limiter, async (req, res) => {
       if (filteredDeep) data = deepSeekFilteredPage(filteredDeep)
     }
     if (!data) {
-      const sqlQuery = parse(req.query, 50, page)
+      const sqlQuery = parse(req.query, 50, page, undefined, knownPriceCents)
       data = convertTime(prepareCached(sqlQuery[0]).all(...sqlQuery[1]))
     }
     logger.info(
@@ -977,7 +982,7 @@ const tradesLimiter = rateLimit({
 
 app.get('/api/trades', tradesLimiter, async (req, res) => {
   try {
-    const sqlQuery = parse(req.query, 1000)
+    const sqlQuery = parse(req.query, 1000, undefined, undefined, knownPriceCents)
     const newestRecord = stmts.newestRecord.get()
     const tot =
       Object.keys(req.query).filter(key => validParameters.includes(key)).length > 0
@@ -999,7 +1004,7 @@ app.get('/api/trades', tradesLimiter, async (req, res) => {
       if (matching === undefined) {
         matching = tot
         if (Object.keys(req.query).filter(key => validParameters.includes(key)).length > 0) {
-          const countQuery = parse(req.query, 1000, undefined, 'count')
+          const countQuery = parse(req.query, 1000, undefined, 'count', knownPriceCents)
           matching = prepareCached(pinnedCountSql(countQuery[2], req.query)).get(...countQuery[1]).total_count
         }
       }
@@ -1219,6 +1224,7 @@ app.post('/api/insert', async (req, res) => {
           trade.timestamp,
           trade.card_name
         )
+        knownPriceCents.add(Math.round(trade.price * 100))
       })
 
       const current_timestamp = Math.round(Date.now() / 1000)
