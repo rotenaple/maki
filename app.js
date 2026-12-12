@@ -95,11 +95,21 @@ const stmts = {
       `),
 }
 
+const warnedOnce = new Set()
+function warnOnce(key, msg) {
+  if (warnedOnce.has(key)) return
+  warnedOnce.add(key)
+  logger.warn(msg)
+}
+
 const stmtCache = new Map()
 function prepareCached(sql) {
   let stmt = stmtCache.get(sql)
   if (!stmt) {
-    if (stmtCache.size >= 128) stmtCache.clear()
+    if (stmtCache.size >= 128) {
+      stmtCache.clear()
+      warnOnce('stmtcache-clear', 'statement cache full (128): cleared, possible query-shape thrashing')
+    }
     stmt = db.prepare(sql)
     stmtCache.set(sql, stmt)
   }
@@ -385,7 +395,10 @@ function metaFingerprintConsistent() {
   )
 }
 
-if (!metaFingerprintConsistent()) rebuildMaterialized()
+if (!metaFingerprintConsistent()) {
+  logger.warn('materialized counters missing or stale (fingerprint mismatch); rebuilding (slow on large databases)')
+  rebuildMaterialized()
+}
 
 // Deep seeks assume no non-NULL TEXT timestamps (read from meta).
 const metaAfterReconcile = db.prepare('SELECT bad_ts_cnt FROM trade_meta WHERE id = 1').get()
@@ -398,6 +411,13 @@ function timestampsClean() {
   const meta = stmtMetaSeekGate.get()
   return !!meta && meta.bad_ts_cnt === 0 && meta.cnt - meta.bucket_cnt - meta.bad_ts_cnt === 0
 }
+
+if (!timestampsNumeric)
+  logger.warn(
+    `unfiltered deep seek disabled: ${metaAfterReconcile?.bad_ts_cnt ?? '?'} rows have non-numeric timestamps`
+  )
+if (!timestampsClean())
+  logger.warn('filtered deep seek disabled: NULL or non-numeric timestamps present (buckets do not partition all rows)')
 
 const streamDb = new Database(dbPath, { readonly: true })
 
@@ -639,10 +659,16 @@ function deepPageOffset(query) {
 
 function deepSeekPage(limit, offset) {
   const bucket = stmtBucketSeek.get(offset)
-  if (!bucket) return null
+  if (!bucket) {
+    warnOnce('deep-unfiltered-nobucket', 'deep unfiltered seek found no bucket (offset beyond data): falling back to parse() scan')
+    return null
+  }
   const dayStart = bucket.day * 86400
   const boundary = stmtBoundaryRow.get(dayStart, dayStart + 86400, offset - bucket.before_cnt)
-  if (!boundary) return null
+  if (!boundary) {
+    warnOnce('deep-unfiltered-noboundary', 'deep unfiltered seek found no boundary row: falling back to parse() scan')
+    return null
+  }
   return convertTime(
     prepareCached(`SELECT * FROM trades WHERE (timestamp, rowid) <= (?,?) ORDER BY TIMESTAMP DESC LIMIT ${limit} OFFSET 0`).all(
       boundary.ts,
@@ -696,14 +722,20 @@ function deepSeekFilteredPage({ limit, offset, kind, key, seasonNumber, asc }) {
   }
   // Negative boundary hours fall back (CAST-hour grouping does not
   // match [hour*3600, +3600) ranges for negative timestamps).
-  if (!bucket || bucket.hour < 0 || (asc && bucket.hour === 0)) return null
+  if (!bucket || bucket.hour < 0 || (asc && bucket.hour === 0)) {
+    warnOnce('deep-filtered-nobucket', 'filtered deep seek found no usable bucket: falling back to parse() scan')
+    return null
+  }
   const hourStart = bucket.hour * 3600
   const within = offset - bucket.before_cnt
   const boundary =
     kind === 'category'
       ? (asc ? stmtHourBoundaryCategoryAsc : stmtHourBoundaryCategory).get(key, hourStart, hourStart + 3600, within)
       : (asc ? stmtHourBoundarySeasonAsc : stmtHourBoundarySeason).get(seasonNumber, hourStart, hourStart + 3600, within)
-  if (!boundary) return null
+  if (!boundary) {
+    warnOnce('deep-filtered-noboundary', 'filtered deep seek found no boundary row: falling back to parse() scan')
+    return null
+  }
   const filterSql = kind === 'category' ? '+category COLLATE NOCASE = (?)' : '+season = (?)'
   const sql = `SELECT * FROM trades WHERE ${filterSql} AND (timestamp, rowid) ${asc ? '>=' : '<='} (?,?) ORDER BY TIMESTAMP ${asc ? 'ASC' : 'DESC'} LIMIT ${limit} OFFSET 0`
   return convertTime(prepareCached(sql).all(kind === 'category' ? key : seasonNumber, boundary.ts, boundary.rid))
@@ -733,7 +765,10 @@ function cachedCount(sqlQuery, query) {
   let tot = countResultCache.get(key)
   if (tot === undefined) {
     tot = prepareCached(sql).get(...sqlQuery[1]).total_count
-    if (countResultCache.size >= 128) countResultCache.clear()
+    if (countResultCache.size >= 128) {
+      countResultCache.clear()
+      warnOnce('countcache-clear', 'tradestotal count cache full (128): cleared, possible query-shape thrashing')
+    }
     countResultCache.set(key, tot)
   }
   return tot
@@ -775,6 +810,7 @@ async function streamTrades(res, sqlQuery, tot, lastUpdated) {
   const useRaw =
     columns.length === tradeRowColumns.length && columns.every((column, i) => column.name === tradeRowColumns[i])
   if (useRaw) stmt.raw(true)
+  else warnOnce('stream-nonraw', 'streaming fetch fell back to object iteration (SELECT * column order mismatch)')
   const rows = useRaw ? stmt.iterate(...sqlQuery[1]) : streamDb.prepare(sqlQuery[0]).iterate(...sqlQuery[1])
 
   // On client abort, finalize the cursor: an abandoned iterate()
@@ -852,6 +888,12 @@ app.get('/api/tradestotal', limiter, async (req, res) => {
     const newestRecord = stmts.newestRecord.get()
     let tot = fastCount(req.query)
     if (tot === undefined) {
+      const filterKeyList = Object.keys(req.query).filter(key => validParameters.includes(key))
+      if (filterKeyList.length > 0)
+        warnOnce(
+          'fastcount:' + [...filterKeyList].sort().join(','),
+          `tradestotal fast path miss for filters [${[...filterKeyList].sort().join(',')}]: falling back to SQL COUNT`
+        )
       tot =
         Object.keys(req.query).filter(key => validParameters.includes(key)).length > 0
           ? cachedCount(sqlQuery, req.query)
