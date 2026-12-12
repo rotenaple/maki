@@ -100,6 +100,72 @@ function prepareCached(sql) {
   return stmt
 }
 
+// Restart rebuilds counters when the meta fingerprint disagrees;
+// value-only UPDATEs do not move the fingerprint and go undetected.
+db.exec(`
+  CREATE TABLE IF NOT EXISTS trade_counts (
+    kind TEXT NOT NULL, key TEXT NOT NULL, cnt INTEGER NOT NULL, PRIMARY KEY (kind, key));
+  CREATE TABLE IF NOT EXISTS trade_day_buckets (
+    day INTEGER PRIMARY KEY, cnt INTEGER NOT NULL);
+  CREATE TRIGGER IF NOT EXISTS trg_trade_counts_season AFTER INSERT ON trades
+  WHEN typeof(NEW.season) IN ('integer', 'real') AND NEW.season = CAST(NEW.season AS INTEGER)
+  BEGIN
+    INSERT INTO trade_counts (kind, key, cnt) VALUES ('season', CAST(CAST(NEW.season AS INTEGER) AS TEXT), 1)
+    ON CONFLICT (kind, key) DO UPDATE SET cnt = cnt + 1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS trg_trade_counts_category AFTER INSERT ON trades
+  WHEN typeof(NEW.category) = 'text'
+  BEGIN
+    INSERT INTO trade_counts (kind, key, cnt) VALUES ('category', lower(NEW.category), 1)
+    ON CONFLICT (kind, key) DO UPDATE SET cnt = cnt + 1;
+  END;
+  CREATE TRIGGER IF NOT EXISTS trg_trade_day_buckets AFTER INSERT ON trades
+  WHEN typeof(NEW.timestamp) IN ('integer', 'real')
+  BEGIN
+    INSERT INTO trade_day_buckets (day, cnt) VALUES (CAST(NEW.timestamp / 86400 AS INTEGER), 1)
+    ON CONFLICT (day) DO UPDATE SET cnt = cnt + 1;
+  END;
+`)
+
+function rebuildMaterialized() {
+  db.exec(`
+    DELETE FROM trade_counts;
+    INSERT INTO trade_counts (kind, key, cnt)
+      SELECT 'season', CAST(CAST(season AS INTEGER) AS TEXT), COUNT(*) FROM trades
+      WHERE typeof(season) IN ('integer', 'real') AND season = CAST(season AS INTEGER)
+      GROUP BY 1, 2;
+    INSERT INTO trade_counts (kind, key, cnt)
+      SELECT 'category', lower(category), COUNT(*) FROM trades
+      WHERE typeof(category) = 'text'
+      GROUP BY 1, 2;
+    DELETE FROM trade_day_buckets;
+    INSERT INTO trade_day_buckets (day, cnt)
+      SELECT CAST(timestamp / 86400 AS INTEGER), COUNT(*) FROM trades
+      WHERE typeof(timestamp) IN ('integer', 'real')
+      GROUP BY 1;
+  `)
+}
+
+function materializedConsistent() {
+  const sum = sql => db.prepare(sql).get().n
+  return (
+    sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_counts WHERE kind = 'season'`) ===
+      sum(`SELECT COUNT(*) AS n FROM trades WHERE typeof(season) IN ('integer', 'real') AND season = CAST(season AS INTEGER)`) &&
+    sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_counts WHERE kind = 'category'`) ===
+      sum(`SELECT COUNT(*) AS n FROM trades WHERE typeof(category) = 'text'`) &&
+    sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_day_buckets`) ===
+      sum(`SELECT COUNT(*) AS n FROM trades WHERE typeof(timestamp) IN ('integer', 'real')`)
+  )
+}
+
+if (!materializedConsistent()) rebuildMaterialized()
+
+// Deep seeks assume no non-NULL TEXT timestamps.
+const timestampsNumeric =
+  db
+    .prepare(`SELECT COUNT(*) AS n FROM trades WHERE timestamp IS NOT NULL AND typeof(timestamp) NOT IN ('integer', 'real')`)
+    .get().n === 0
+
 const app = express()
 app.set('trust proxy', 1)
 
@@ -136,6 +202,73 @@ const validParameters = [
   'sincetime',
 ]
 
+const tradeCategories = ['common', 'uncommon', 'rare', 'ultra-rare', 'epic', 'legendary'] // mirrors util/parse.js
+const stmtCountLookup = db.prepare('SELECT cnt FROM trade_counts WHERE kind = ? AND key = ?')
+const stmtBucketSeek = db.prepare(`
+  SELECT day, before_cnt FROM (
+    SELECT day, cnt, (SUM(cnt) OVER (ORDER BY day DESC) - cnt) AS before_cnt FROM trade_day_buckets
+  ) WHERE before_cnt + cnt > ? ORDER BY before_cnt ASC LIMIT 1`)
+const stmtBoundaryRow = db.prepare(`
+  SELECT timestamp AS ts, rowid AS rid FROM trades
+  WHERE timestamp >= ? AND timestamp < ? ORDER BY timestamp DESC, rowid DESC LIMIT 1 OFFSET ?`)
+
+function fastCount(query) {
+  const filterKeys = Object.keys(query).filter(key => validParameters.includes(key))
+  if (filterKeys.length !== 1) return undefined
+  const key = filterKeys[0]
+  if (key === 'season') {
+    const n = Number(query.season)
+    if (!Number.isInteger(n)) return undefined
+    return stmtCountLookup.get('season', String(n))?.cnt ?? 0
+  }
+  if (key === 'category') {
+    const normalized = String(query.category).toLowerCase().replaceAll(' ', '-')
+    if (!tradeCategories.includes(normalized)) return undefined
+    const code = normalized === 'ultra-rare' ? 'ur' : normalized[0]
+    return stmtCountLookup.get('category', code.toLowerCase())?.cnt ?? 0
+  }
+  return undefined
+}
+
+function deepPageOffset(query) {
+  if (!timestampsNumeric) return null
+  for (const key of Object.keys(query)) {
+    if (validParameters.includes(key)) {
+      if (!(key === 'category' && String(query.category).toLowerCase() === 'all')) return null
+    } else if (!['page', 'limit', 'sortval', 'sortorder', 'offset'].includes(key)) {
+      return null
+    }
+  }
+  if (query.sortval && String(query.sortval).toUpperCase() !== 'TIMESTAMP') return null
+  if (query.sortorder && String(query.sortorder).toUpperCase() !== 'DESC') return null
+  const limitStr = query.limit ?? '50'
+  const pageStr = query.page ?? '1'
+  if (!/^\d+$/.test(limitStr) || !/^\d+$/.test(pageStr)) return null
+  const limit = Number(limitStr)
+  if (limit < 1) return null
+  let offset
+  if (query.offset !== undefined) {
+    if (!/^\d+$/.test(query.offset)) return null
+    offset = Number(query.offset)
+  } else {
+    offset = (Number(pageStr) - 1) * limit
+  }
+  return offset >= 100000 ? { limit, offset } : null
+}
+
+function deepSeekPage(limit, offset) {
+  const bucket = stmtBucketSeek.get(offset)
+  if (!bucket) return null
+  const dayStart = bucket.day * 86400
+  const boundary = stmtBoundaryRow.get(dayStart, dayStart + 86400, offset - bucket.before_cnt)
+  if (!boundary) return null
+  return convertTime(
+    db
+      .prepare(`SELECT * FROM trades WHERE (timestamp, rowid) <= (?,?) ORDER BY TIMESTAMP DESC LIMIT ${limit} OFFSET 0`)
+      .all(boundary.ts, boundary.rid)
+  )
+}
+
 app.get('/api/tradestotal', limiter, async (req, res) => {
   try {
     const origin = req.headers['x-origin']
@@ -150,10 +283,13 @@ app.get('/api/tradestotal', limiter, async (req, res) => {
     const page = queryParameters.page ? parseInt(queryParameters.page) + 1 : 1
     const sqlQuery = parse(queryParameters, 50, page, 'count')
     const newestRecord = stmts.newestRecord.get()
-    let tot =
-      Object.keys(req.query).filter(key => validParameters.includes(key)).length > 0
-        ? prepareCached(sqlQuery[2]).get(...sqlQuery[1]).total_count
-        : newestRecord.records
+    let tot = fastCount(req.query)
+    if (tot === undefined) {
+      tot =
+        Object.keys(req.query).filter(key => validParameters.includes(key)).length > 0
+          ? prepareCached(sqlQuery[2]).get(...sqlQuery[1]).total_count
+          : newestRecord.records
+    }
     if (Array.isArray(tot)) tot = tot[0] ? tot[0].total_count : 0
     logger.info(
       {
@@ -186,8 +322,13 @@ app.get('/api/trades-paginated', limiter, async (req, res) => {
   try {
     const origin = req.headers['x-origin']
     const page = req.query.page ? parseInt(req.query.page) : 1
-    const sqlQuery = parse(req.query, 50, page)
-    const data = convertTime(prepareCached(sqlQuery[0]).all(...sqlQuery[1]))
+    let data = null
+    const deep = deepPageOffset(req.query)
+    if (deep) data = deepSeekPage(deep.limit, deep.offset)
+    if (!data) {
+      const sqlQuery = parse(req.query, 50, page)
+      data = convertTime(prepareCached(sqlQuery[0]).all(...sqlQuery[1]))
+    }
     logger.info(
       {
         type: 'api',
