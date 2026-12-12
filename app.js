@@ -124,7 +124,9 @@ db.exec(`
     bucket_cnt INTEGER NOT NULL,
     bad_ts_cnt INTEGER NOT NULL,
     hour_category_cnt INTEGER NOT NULL DEFAULT 0,
-    hour_season_cnt INTEGER NOT NULL DEFAULT 0);
+    hour_season_cnt INTEGER NOT NULL DEFAULT 0,
+    seller_category_cnt INTEGER NOT NULL DEFAULT 0,
+    season_buyer_cnt INTEGER NOT NULL DEFAULT 0);
   DROP TRIGGER IF EXISTS trg_trade_counts_season;
   CREATE TRIGGER trg_trade_counts_season AFTER INSERT ON trades
   WHEN typeof(NEW.season) IN ('integer', 'real') AND NEW.season = CAST(NEW.season AS INTEGER)
@@ -187,6 +189,22 @@ db.exec(`
     ON CONFLICT (hour, kind, key) DO UPDATE SET cnt = cnt + 1;
     UPDATE trade_meta SET hour_season_cnt = hour_season_cnt + 1 WHERE id = 1;
   END;
+  DROP TRIGGER IF EXISTS trg_trade_counts_seller_category;
+  CREATE TRIGGER trg_trade_counts_seller_category AFTER INSERT ON trades
+  WHEN typeof(NEW.seller) = 'text' AND typeof(NEW.category) = 'text'
+  BEGIN
+    INSERT INTO trade_counts (kind, key, cnt) VALUES ('seller_category', lower(NEW.seller) || '|' || lower(NEW.category), 1)
+    ON CONFLICT (kind, key) DO UPDATE SET cnt = cnt + 1;
+    UPDATE trade_meta SET seller_category_cnt = seller_category_cnt + 1 WHERE id = 1;
+  END;
+  DROP TRIGGER IF EXISTS trg_trade_counts_season_buyer;
+  CREATE TRIGGER trg_trade_counts_season_buyer AFTER INSERT ON trades
+  WHEN typeof(NEW.season) IN ('integer', 'real') AND NEW.season = CAST(NEW.season AS INTEGER) AND typeof(NEW.buyer) = 'text'
+  BEGIN
+    INSERT INTO trade_counts (kind, key, cnt) VALUES ('season_buyer', CAST(CAST(NEW.season AS INTEGER) AS TEXT) || '|' || lower(NEW.buyer), 1)
+    ON CONFLICT (kind, key) DO UPDATE SET cnt = cnt + 1;
+    UPDATE trade_meta SET season_buyer_cnt = season_buyer_cnt + 1 WHERE id = 1;
+  END;
 `)
 
 // Absent per-kind columns get sentinel -1, which matches no real sum,
@@ -197,6 +215,10 @@ db.exec(`
     db.exec('ALTER TABLE trade_meta ADD COLUMN hour_category_cnt INTEGER NOT NULL DEFAULT -1')
   if (!metaColumns.has('hour_season_cnt'))
     db.exec('ALTER TABLE trade_meta ADD COLUMN hour_season_cnt INTEGER NOT NULL DEFAULT -1')
+  if (!metaColumns.has('seller_category_cnt'))
+    db.exec('ALTER TABLE trade_meta ADD COLUMN seller_category_cnt INTEGER NOT NULL DEFAULT -1')
+  if (!metaColumns.has('season_buyer_cnt'))
+    db.exec('ALTER TABLE trade_meta ADD COLUMN season_buyer_cnt INTEGER NOT NULL DEFAULT -1')
 }
 function rebuildMaterialized() {
   // A failed guard lands in that dimension's NULL group only (e.g. a TEXT
@@ -217,9 +239,11 @@ function rebuildMaterialized() {
         THEN CAST(timestamp / 3600 AS INTEGER) END AS h,
       CASE WHEN timestamp IS NOT NULL AND typeof(timestamp) NOT IN ('integer', 'real')
         THEN 1 ELSE 0 END AS bad,
+      CASE WHEN typeof(seller) = 'text' THEN lower(seller) END AS sl,
+      CASE WHEN typeof(buyer) = 'text' THEN lower(buyer) END AS bl,
       COUNT(*) AS cnt
     FROM trades
-    GROUP BY 1, 2, 3, 4, 5;
+    GROUP BY 1, 2, 3, 4, 5, 6, 7;
     INSERT INTO trade_counts (kind, key, cnt)
       SELECT 'season', CAST(s AS TEXT), SUM(cnt) FROM _rebuild_grp WHERE s IS NOT NULL GROUP BY s;
     INSERT INTO trade_counts (kind, key, cnt)
@@ -235,9 +259,15 @@ function rebuildMaterialized() {
     INSERT INTO trade_hour_buckets (hour, kind, key, cnt)
       SELECT h, 'season', CAST(s AS TEXT), SUM(cnt) FROM _rebuild_grp
       WHERE h IS NOT NULL AND s IS NOT NULL GROUP BY h, s;
+    INSERT INTO trade_counts (kind, key, cnt)
+      SELECT 'seller_category', sl || '|' || c, SUM(cnt) FROM _rebuild_grp
+      WHERE sl IS NOT NULL AND c IS NOT NULL GROUP BY sl, c;
+    INSERT INTO trade_counts (kind, key, cnt)
+      SELECT 'season_buyer', CAST(s AS TEXT) || '|' || bl, SUM(cnt) FROM _rebuild_grp
+      WHERE s IS NOT NULL AND bl IS NOT NULL GROUP BY s, bl;
     INSERT OR REPLACE INTO trade_meta
       (id, cnt, season_cnt, category_cnt, season_category_cnt, bucket_cnt, bad_ts_cnt,
-       hour_category_cnt, hour_season_cnt)
+       hour_category_cnt, hour_season_cnt, seller_category_cnt, season_buyer_cnt)
     SELECT 1,
       (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp),
       (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE s IS NOT NULL),
@@ -246,7 +276,9 @@ function rebuildMaterialized() {
       (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE d IS NOT NULL),
       (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE bad = 1),
       (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE h IS NOT NULL AND c IS NOT NULL),
-      (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE h IS NOT NULL AND s IS NOT NULL);
+      (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE h IS NOT NULL AND s IS NOT NULL),
+      (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE sl IS NOT NULL AND c IS NOT NULL),
+      (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE s IS NOT NULL AND bl IS NOT NULL);
     DROP TABLE temp._rebuild_grp;
   `)
 }
@@ -254,7 +286,7 @@ function rebuildMaterialized() {
 function metaFingerprintConsistent() {
   const meta = db
     .prepare(
-      'SELECT cnt, season_cnt, category_cnt, season_category_cnt, bucket_cnt, hour_category_cnt, hour_season_cnt FROM trade_meta WHERE id = 1'
+      'SELECT cnt, season_cnt, category_cnt, season_category_cnt, bucket_cnt, hour_category_cnt, hour_season_cnt, seller_category_cnt, season_buyer_cnt FROM trade_meta WHERE id = 1'
     )
     .get()
   if (!meta) return false
@@ -271,7 +303,11 @@ function metaFingerprintConsistent() {
     meta.hour_category_cnt ===
       sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_hour_buckets WHERE kind = 'category'`) &&
     meta.hour_season_cnt ===
-      sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_hour_buckets WHERE kind = 'season'`)
+      sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_hour_buckets WHERE kind = 'season'`) &&
+    meta.seller_category_cnt ===
+      sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_counts WHERE kind = 'seller_category'`) &&
+    meta.season_buyer_cnt ===
+      sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_counts WHERE kind = 'season_buyer'`)
   )
 }
 
@@ -372,6 +408,39 @@ function fastCount(query) {
   }
   if (filterKeys.length === 2 && seasonOk && categoryCode) {
     return stmtCountLookup.get('season_category', `${seasonNumber}|${categoryCode}`)?.cnt ?? 0
+  }
+  const partyKey = value =>
+    typeof value === 'string' &&
+    value !== '' &&
+    value.toLowerCase() !== 'all' &&
+    !/[^\x00-\x7F]/.test(value)
+      ? value.replaceAll(' ', '_').toLowerCase()
+      : null
+  if (
+    filterKeys.length === 2 &&
+    filterKeys.includes('seller') &&
+    filterKeys.includes('category') &&
+    typeof query.category === 'string' &&
+    categoryCode
+  ) {
+    const sellerKey = partyKey(query.seller)
+    if (sellerKey !== null) {
+      return stmtCountLookup.get('seller_category', `${sellerKey}|${categoryCode}`)?.cnt ?? 0
+    }
+  }
+  if (
+    filterKeys.length === 2 &&
+    filterKeys.includes('season') &&
+    filterKeys.includes('buyer') &&
+    seasonOk &&
+    Number.isSafeInteger(seasonNumber) &&
+    typeof query.season === 'string' &&
+    query.season !== ''
+  ) {
+    const buyerKey = partyKey(query.buyer)
+    if (buyerKey !== null) {
+      return stmtCountLookup.get('season_buyer', `${seasonNumber}|${buyerKey}`)?.cnt ?? 0
+    }
   }
   return undefined
 }
