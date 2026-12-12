@@ -112,6 +112,9 @@ db.exec(`
     kind TEXT NOT NULL, key TEXT NOT NULL, cnt INTEGER NOT NULL, PRIMARY KEY (kind, key));
   CREATE TABLE IF NOT EXISTS trade_day_buckets (
     day INTEGER PRIMARY KEY, cnt INTEGER NOT NULL);
+  CREATE TABLE IF NOT EXISTS trade_hour_buckets (
+    hour INTEGER NOT NULL, kind TEXT NOT NULL, key TEXT NOT NULL, cnt INTEGER NOT NULL,
+    PRIMARY KEY (hour, kind, key));
   CREATE TABLE IF NOT EXISTS trade_meta (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     cnt INTEGER NOT NULL,
@@ -119,7 +122,9 @@ db.exec(`
     category_cnt INTEGER NOT NULL,
     season_category_cnt INTEGER NOT NULL,
     bucket_cnt INTEGER NOT NULL,
-    bad_ts_cnt INTEGER NOT NULL);
+    bad_ts_cnt INTEGER NOT NULL,
+    hour_category_cnt INTEGER NOT NULL DEFAULT 0,
+    hour_season_cnt INTEGER NOT NULL DEFAULT 0);
   DROP TRIGGER IF EXISTS trg_trade_counts_season;
   CREATE TRIGGER trg_trade_counts_season AFTER INSERT ON trades
   WHEN typeof(NEW.season) IN ('integer', 'real') AND NEW.season = CAST(NEW.season AS INTEGER)
@@ -164,14 +169,42 @@ db.exec(`
   BEGIN
     UPDATE trade_meta SET bad_ts_cnt = bad_ts_cnt + 1 WHERE id = 1;
   END;
+  DROP TRIGGER IF EXISTS trg_trade_hour_category;
+  CREATE TRIGGER trg_trade_hour_category AFTER INSERT ON trades
+  WHEN typeof(NEW.timestamp) IN ('integer', 'real') AND typeof(NEW.category) = 'text'
+  BEGIN
+    INSERT INTO trade_hour_buckets (hour, kind, key, cnt)
+    VALUES (CAST(NEW.timestamp / 3600 AS INTEGER), 'category', lower(NEW.category), 1)
+    ON CONFLICT (hour, kind, key) DO UPDATE SET cnt = cnt + 1;
+    UPDATE trade_meta SET hour_category_cnt = hour_category_cnt + 1 WHERE id = 1;
+  END;
+  DROP TRIGGER IF EXISTS trg_trade_hour_season;
+  CREATE TRIGGER trg_trade_hour_season AFTER INSERT ON trades
+  WHEN typeof(NEW.timestamp) IN ('integer', 'real') AND typeof(NEW.season) IN ('integer', 'real') AND NEW.season = CAST(NEW.season AS INTEGER)
+  BEGIN
+    INSERT INTO trade_hour_buckets (hour, kind, key, cnt)
+    VALUES (CAST(NEW.timestamp / 3600 AS INTEGER), 'season', CAST(CAST(NEW.season AS INTEGER) AS TEXT), 1)
+    ON CONFLICT (hour, kind, key) DO UPDATE SET cnt = cnt + 1;
+    UPDATE trade_meta SET hour_season_cnt = hour_season_cnt + 1 WHERE id = 1;
+  END;
 `)
 
+// Absent per-kind columns get sentinel -1, which matches no real sum,
+// so the fingerprint check fails and rebuildMaterialized() runs.
+{
+  const metaColumns = new Set(db.prepare('PRAGMA table_info(trade_meta)').all().map(col => col.name))
+  if (!metaColumns.has('hour_category_cnt'))
+    db.exec('ALTER TABLE trade_meta ADD COLUMN hour_category_cnt INTEGER NOT NULL DEFAULT -1')
+  if (!metaColumns.has('hour_season_cnt'))
+    db.exec('ALTER TABLE trade_meta ADD COLUMN hour_season_cnt INTEGER NOT NULL DEFAULT -1')
+}
 function rebuildMaterialized() {
   // A failed guard lands in that dimension's NULL group only (e.g. a TEXT
   // season still counts toward category and bucket).
   db.exec(`
     DELETE FROM trade_counts;
     DELETE FROM trade_day_buckets;
+    DELETE FROM trade_hour_buckets;
     DROP TABLE IF EXISTS temp._rebuild_grp;
     CREATE TEMP TABLE _rebuild_grp AS
     SELECT
@@ -180,11 +213,13 @@ function rebuildMaterialized() {
       CASE WHEN typeof(category) = 'text' THEN lower(category) END AS c,
       CASE WHEN typeof(timestamp) IN ('integer', 'real')
         THEN CAST(timestamp / 86400 AS INTEGER) END AS d,
+      CASE WHEN typeof(timestamp) IN ('integer', 'real')
+        THEN CAST(timestamp / 3600 AS INTEGER) END AS h,
       CASE WHEN timestamp IS NOT NULL AND typeof(timestamp) NOT IN ('integer', 'real')
         THEN 1 ELSE 0 END AS bad,
       COUNT(*) AS cnt
     FROM trades
-    GROUP BY 1, 2, 3, 4;
+    GROUP BY 1, 2, 3, 4, 5;
     INSERT INTO trade_counts (kind, key, cnt)
       SELECT 'season', CAST(s AS TEXT), SUM(cnt) FROM _rebuild_grp WHERE s IS NOT NULL GROUP BY s;
     INSERT INTO trade_counts (kind, key, cnt)
@@ -194,22 +229,33 @@ function rebuildMaterialized() {
       WHERE s IS NOT NULL AND c IS NOT NULL GROUP BY s, c;
     INSERT INTO trade_day_buckets (day, cnt)
       SELECT d, SUM(cnt) FROM _rebuild_grp WHERE d IS NOT NULL GROUP BY d;
+    INSERT INTO trade_hour_buckets (hour, kind, key, cnt)
+      SELECT h, 'category', c, SUM(cnt) FROM _rebuild_grp
+      WHERE h IS NOT NULL AND c IS NOT NULL GROUP BY h, c;
+    INSERT INTO trade_hour_buckets (hour, kind, key, cnt)
+      SELECT h, 'season', CAST(s AS TEXT), SUM(cnt) FROM _rebuild_grp
+      WHERE h IS NOT NULL AND s IS NOT NULL GROUP BY h, s;
     INSERT OR REPLACE INTO trade_meta
-      (id, cnt, season_cnt, category_cnt, season_category_cnt, bucket_cnt, bad_ts_cnt)
+      (id, cnt, season_cnt, category_cnt, season_category_cnt, bucket_cnt, bad_ts_cnt,
+       hour_category_cnt, hour_season_cnt)
     SELECT 1,
       (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp),
       (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE s IS NOT NULL),
       (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE c IS NOT NULL),
       (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE s IS NOT NULL AND c IS NOT NULL),
       (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE d IS NOT NULL),
-      (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE bad = 1);
+      (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE bad = 1),
+      (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE h IS NOT NULL AND c IS NOT NULL),
+      (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE h IS NOT NULL AND s IS NOT NULL);
     DROP TABLE temp._rebuild_grp;
   `)
 }
 
 function metaFingerprintConsistent() {
   const meta = db
-    .prepare('SELECT cnt, season_cnt, category_cnt, season_category_cnt, bucket_cnt FROM trade_meta WHERE id = 1')
+    .prepare(
+      'SELECT cnt, season_cnt, category_cnt, season_category_cnt, bucket_cnt, hour_category_cnt, hour_season_cnt FROM trade_meta WHERE id = 1'
+    )
     .get()
   if (!meta) return false
   const sum = sql => db.prepare(sql).get().n
@@ -221,7 +267,11 @@ function metaFingerprintConsistent() {
       sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_counts WHERE kind = 'category'`) &&
     meta.season_category_cnt ===
       sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_counts WHERE kind = 'season_category'`) &&
-    meta.bucket_cnt === sum('SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_day_buckets')
+    meta.bucket_cnt === sum('SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_day_buckets') &&
+    meta.hour_category_cnt ===
+      sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_hour_buckets WHERE kind = 'category'`) &&
+    meta.hour_season_cnt ===
+      sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_hour_buckets WHERE kind = 'season'`)
   )
 }
 
@@ -230,6 +280,14 @@ if (!metaFingerprintConsistent()) rebuildMaterialized()
 // Deep seeks assume no non-NULL TEXT timestamps (read from meta).
 const metaAfterReconcile = db.prepare('SELECT bad_ts_cnt FROM trade_meta WHERE id = 1').get()
 const timestampsNumeric = !!metaAfterReconcile && metaAfterReconcile.bad_ts_cnt === 0
+
+// Filtered seek also requires no NULL timestamps (buckets must
+// partition every row).
+const stmtMetaSeekGate = db.prepare('SELECT cnt, bucket_cnt, bad_ts_cnt FROM trade_meta WHERE id = 1')
+function timestampsClean() {
+  const meta = stmtMetaSeekGate.get()
+  return !!meta && meta.bad_ts_cnt === 0 && meta.cnt - meta.bucket_cnt - meta.bad_ts_cnt === 0
+}
 
 const app = express()
 app.set('trust proxy', 1)
@@ -276,6 +334,26 @@ const stmtBucketSeek = db.prepare(`
 const stmtBoundaryRow = db.prepare(`
   SELECT timestamp AS ts, rowid AS rid FROM trades
   WHERE timestamp >= ? AND timestamp < ? ORDER BY timestamp DESC, rowid DESC LIMIT 1 OFFSET ?`)
+const stmtHourBucketStreamDesc = db.prepare(`
+  SELECT hour, cnt FROM trade_hour_buckets WHERE kind = ? AND key = ? ORDER BY hour DESC`)
+const stmtHourBucketStreamAsc = db.prepare(`
+  SELECT hour, cnt FROM trade_hour_buckets WHERE kind = ? AND key = ? ORDER BY hour ASC`)
+const stmtHourBoundaryCategory = db.prepare(`
+  SELECT timestamp AS ts, rowid AS rid FROM trades
+  WHERE +category COLLATE NOCASE = ? AND timestamp >= ? AND timestamp < ?
+  ORDER BY timestamp DESC, rowid DESC LIMIT 1 OFFSET ?`)
+const stmtHourBoundarySeason = db.prepare(`
+  SELECT timestamp AS ts, rowid AS rid FROM trades
+  WHERE +season = ? AND timestamp >= ? AND timestamp < ?
+  ORDER BY timestamp DESC, rowid DESC LIMIT 1 OFFSET ?`)
+const stmtHourBoundaryCategoryAsc = db.prepare(`
+  SELECT timestamp AS ts, rowid AS rid FROM trades
+  WHERE +category COLLATE NOCASE = ? AND timestamp >= ? AND timestamp < ?
+  ORDER BY timestamp ASC, rowid ASC LIMIT 1 OFFSET ?`)
+const stmtHourBoundarySeasonAsc = db.prepare(`
+  SELECT timestamp AS ts, rowid AS rid FROM trades
+  WHERE +season = ? AND timestamp >= ? AND timestamp < ?
+  ORDER BY timestamp ASC, rowid ASC LIMIT 1 OFFSET ?`)
 
 function fastCount(query) {
   const filterKeys = Object.keys(query).filter(key => validParameters.includes(key))
@@ -298,17 +376,14 @@ function fastCount(query) {
   return undefined
 }
 
-function deepPageOffset(query) {
-  if (!timestampsNumeric) return null
-  for (const key of Object.keys(query)) {
-    if (validParameters.includes(key)) {
-      if (!(key === 'category' && String(query.category).toLowerCase() === 'all')) return null
-    } else if (!['page', 'limit', 'sortval', 'sortorder', 'offset'].includes(key)) {
-      return null
-    }
-  }
+function deepPaging(query, allowAsc = false) {
   if (query.sortval && String(query.sortval).toUpperCase() !== 'TIMESTAMP') return null
-  if (query.sortorder && String(query.sortorder).toUpperCase() !== 'DESC') return null
+  let asc = false
+  if (query.sortorder) {
+    const sortOrder = String(query.sortorder).toUpperCase()
+    if (sortOrder === 'ASC' && allowAsc) asc = true
+    else if (sortOrder !== 'DESC') return null
+  }
   const limitStr = query.limit ?? '50'
   const pageStr = query.page ?? '1'
   if (!/^\d+$/.test(limitStr) || !/^\d+$/.test(pageStr)) return null
@@ -321,7 +396,20 @@ function deepPageOffset(query) {
   } else {
     offset = (Number(pageStr) - 1) * limit
   }
-  return offset >= 100000 ? { limit, offset } : null
+  return { limit, offset, asc }
+}
+
+function deepPageOffset(query) {
+  if (!timestampsNumeric) return null
+  for (const key of Object.keys(query)) {
+    if (validParameters.includes(key)) {
+      if (!(key === 'category' && String(query.category).toLowerCase() === 'all')) return null
+    } else if (!['page', 'limit', 'sortval', 'sortorder', 'offset'].includes(key)) {
+      return null
+    }
+  }
+  const paging = deepPaging(query)
+  return paging && paging.offset >= 100000 ? paging : null
 }
 
 function deepSeekPage(limit, offset) {
@@ -336,6 +424,107 @@ function deepSeekPage(limit, offset) {
       .all(boundary.ts, boundary.rid)
   )
 }
+
+const FILTERED_DEEP_MIN_OFFSET = 5000
+function deepFilteredPageOffset(query) {
+  if (!timestampsClean()) return null
+  const filterKeys = []
+  for (const key of Object.keys(query)) {
+    if (validParameters.includes(key)) filterKeys.push(key)
+    else if (!['page', 'limit', 'sortval', 'sortorder', 'offset'].includes(key)) return null
+  }
+  if (filterKeys.length !== 1) return null
+  let kind, key, seasonNumber
+  if (filterKeys[0] === 'category') {
+    if (typeof query.category !== 'string') return null
+    const normalized = query.category.toLowerCase().replaceAll(' ', '-')
+    if (!tradeCategories.includes(normalized)) return null
+    kind = 'category'
+    key = normalized === 'ultra-rare' ? 'ur' : normalized[0]
+  } else if (filterKeys[0] === 'season') {
+    if (typeof query.season !== 'string' || query.season === '') return null
+    seasonNumber = Number(query.season)
+    if (!Number.isInteger(seasonNumber)) return null
+    kind = 'season'
+    key = String(seasonNumber)
+  } else {
+    return null
+  }
+  // deepPaging() String()-coerces sorts; require strings here so
+  // repeated-parameter arrays reach parse()'s error path.
+  if (query.sortval !== undefined && typeof query.sortval !== 'string') return null
+  if (query.sortorder !== undefined && typeof query.sortorder !== 'string') return null
+  const paging = deepPaging(query, true)
+  return paging && paging.offset >= FILTERED_DEEP_MIN_OFFSET ? { ...paging, kind, key, seasonNumber } : null
+}
+
+function deepSeekFilteredPage({ limit, offset, kind, key, seasonNumber, asc }) {
+  let bucket = null
+  let beforeCnt = 0
+  for (const row of (asc ? stmtHourBucketStreamAsc : stmtHourBucketStreamDesc).iterate(kind, key)) {
+    if (beforeCnt + row.cnt > offset) {
+      bucket = { hour: row.hour, before_cnt: beforeCnt }
+      break
+    }
+    beforeCnt += row.cnt
+  }
+  // Negative boundary hours fall back (CAST-hour grouping does not
+  // match [hour*3600, +3600) ranges for negative timestamps).
+  if (!bucket || bucket.hour < 0 || (asc && bucket.hour === 0)) return null
+  const hourStart = bucket.hour * 3600
+  const within = offset - bucket.before_cnt
+  const boundary =
+    kind === 'category'
+      ? (asc ? stmtHourBoundaryCategoryAsc : stmtHourBoundaryCategory).get(key, hourStart, hourStart + 3600, within)
+      : (asc ? stmtHourBoundarySeasonAsc : stmtHourBoundarySeason).get(seasonNumber, hourStart, hourStart + 3600, within)
+  if (!boundary) return null
+  const filterSql = kind === 'category' ? '+category COLLATE NOCASE = (?)' : '+season = (?)'
+  const sql = `SELECT * FROM trades WHERE ${filterSql} AND (timestamp, rowid) ${asc ? '>=' : '<='} (?,?) ORDER BY TIMESTAMP ${asc ? 'ASC' : 'DESC'} LIMIT ${limit} OFFSET 0`
+  return convertTime(prepareCached(sql).all(kind === 'category' ? key : seasonNumber, boundary.ts, boundary.rid))
+}
+
+const countResultCache = new Map()
+const stmtMetaCnt = db.prepare('SELECT cnt FROM trade_meta WHERE id = 1')
+function cachedCount(sqlQuery) {
+  const meta = stmtMetaCnt.get()
+  if (!meta) return prepareCached(sqlQuery[2]).get(...sqlQuery[1]).total_count
+  const key = meta.cnt + '|' + sqlQuery[2] + '|' + JSON.stringify(sqlQuery[1])
+  let tot = countResultCache.get(key)
+  if (tot === undefined) {
+    tot = prepareCached(sqlQuery[2]).get(...sqlQuery[1]).total_count
+    if (countResultCache.size >= 128) countResultCache.clear()
+    countResultCache.set(key, tot)
+  }
+  return tot
+}
+
+function summarizeWrappedGroups(groups) {
+  let total = 0
+  const byCategory = new Map()
+  const bySeason = new Map()
+  for (const g of groups) {
+    total += g.count
+    byCategory.set(g.category, (byCategory.get(g.category) ?? 0) + g.count)
+    bySeason.set(g.season, (bySeason.get(g.season) ?? 0) + g.count)
+  }
+  const top = map => {
+    let best = null
+    let tied = false
+    for (const [key, count] of map) {
+      if (!best || count > best.count) {
+        best = { key, count }
+        tied = false
+      } else if (count === best.count) {
+        tied = true
+      }
+    }
+    return { best, tied }
+  }
+  const cat = top(byCategory)
+  const sea = top(bySeason)
+  return { total, cat: cat.best, catTied: cat.tied, season: sea.best, seasonTied: sea.tied }
+}
+
 
 app.get('/api/tradestotal', limiter, async (req, res) => {
   try {
@@ -393,6 +582,10 @@ app.get('/api/trades-paginated', limiter, async (req, res) => {
     let data = null
     const deep = deepPageOffset(req.query)
     if (deep) data = deepSeekPage(deep.limit, deep.offset)
+    if (!data) {
+      const filteredDeep = deepFilteredPageOffset(req.query)
+      if (filteredDeep) data = deepSeekFilteredPage(filteredDeep)
+    }
     if (!data) {
       const sqlQuery = parse(req.query, 50, page)
       data = convertTime(prepareCached(sqlQuery[0]).all(...sqlQuery[1]))
