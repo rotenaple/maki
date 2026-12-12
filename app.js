@@ -16,7 +16,8 @@ import { statSync } from 'fs'
 
 const port = process.env.PORT || 3000
 
-const db = new Database('trades.db')
+const dbPath = process.env.TRADES_DB_PATH || 'trades.db'
+const db = new Database(dbPath)
 db.pragma('journal_mode = WAL')
 db.pragma('synchronous = NORMAL')
 
@@ -126,7 +127,8 @@ db.exec(`
     hour_category_cnt INTEGER NOT NULL DEFAULT 0,
     hour_season_cnt INTEGER NOT NULL DEFAULT 0,
     seller_category_cnt INTEGER NOT NULL DEFAULT 0,
-    season_buyer_cnt INTEGER NOT NULL DEFAULT 0);
+    season_buyer_cnt INTEGER NOT NULL DEFAULT 0,
+    price_cnt INTEGER NOT NULL DEFAULT 0);
   DROP TRIGGER IF EXISTS trg_trade_counts_season;
   CREATE TRIGGER trg_trade_counts_season AFTER INSERT ON trades
   WHEN typeof(NEW.season) IN ('integer', 'real') AND NEW.season = CAST(NEW.season AS INTEGER)
@@ -205,6 +207,15 @@ db.exec(`
     ON CONFLICT (kind, key) DO UPDATE SET cnt = cnt + 1;
     UPDATE trade_meta SET season_buyer_cnt = season_buyer_cnt + 1 WHERE id = 1;
   END;
+  DROP TRIGGER IF EXISTS trg_trade_counts_price;
+  CREATE TRIGGER trg_trade_counts_price AFTER INSERT ON trades
+  WHEN typeof(NEW.price) IN ('integer', 'real') AND ABS(NEW.price) < 1e15
+  BEGIN
+    INSERT INTO trade_counts (kind, key, cnt) VALUES ('price', CAST(CAST(ROUND(NEW.price * 100) AS INTEGER) AS TEXT), 1)
+    ON CONFLICT (kind, key) DO UPDATE SET cnt = cnt + 1;
+    UPDATE trade_meta SET price_cnt = price_cnt + 1 WHERE id = 1;
+  END;
+  DROP TRIGGER IF EXISTS trg_trade_meta_bad_price;
 `)
 
 // Absent per-kind columns get sentinel -1, which matches no real sum,
@@ -219,7 +230,10 @@ db.exec(`
     db.exec('ALTER TABLE trade_meta ADD COLUMN seller_category_cnt INTEGER NOT NULL DEFAULT -1')
   if (!metaColumns.has('season_buyer_cnt'))
     db.exec('ALTER TABLE trade_meta ADD COLUMN season_buyer_cnt INTEGER NOT NULL DEFAULT -1')
+  if (!metaColumns.has('price_cnt'))
+    db.exec('ALTER TABLE trade_meta ADD COLUMN price_cnt INTEGER NOT NULL DEFAULT -1')
 }
+
 function rebuildMaterialized() {
   // A failed guard lands in that dimension's NULL group only (e.g. a TEXT
   // season still counts toward category and bucket).
@@ -241,9 +255,11 @@ function rebuildMaterialized() {
         THEN 1 ELSE 0 END AS bad,
       CASE WHEN typeof(seller) = 'text' THEN lower(seller) END AS sl,
       CASE WHEN typeof(buyer) = 'text' THEN lower(buyer) END AS bl,
+      CASE WHEN typeof(price) IN ('integer', 'real') AND ABS(price) < 1e15
+        THEN CAST(CAST(ROUND(price * 100) AS INTEGER) AS TEXT) END AS pc,
       COUNT(*) AS cnt
     FROM trades
-    GROUP BY 1, 2, 3, 4, 5, 6, 7;
+    GROUP BY 1, 2, 3, 4, 5, 6, 7, 8;
     INSERT INTO trade_counts (kind, key, cnt)
       SELECT 'season', CAST(s AS TEXT), SUM(cnt) FROM _rebuild_grp WHERE s IS NOT NULL GROUP BY s;
     INSERT INTO trade_counts (kind, key, cnt)
@@ -265,9 +281,13 @@ function rebuildMaterialized() {
     INSERT INTO trade_counts (kind, key, cnt)
       SELECT 'season_buyer', CAST(s AS TEXT) || '|' || bl, SUM(cnt) FROM _rebuild_grp
       WHERE s IS NOT NULL AND bl IS NOT NULL GROUP BY s, bl;
+    INSERT INTO trade_counts (kind, key, cnt)
+      SELECT 'price', pc, SUM(cnt) FROM _rebuild_grp
+      WHERE pc IS NOT NULL GROUP BY pc;
     INSERT OR REPLACE INTO trade_meta
       (id, cnt, season_cnt, category_cnt, season_category_cnt, bucket_cnt, bad_ts_cnt,
-       hour_category_cnt, hour_season_cnt, seller_category_cnt, season_buyer_cnt)
+       hour_category_cnt, hour_season_cnt, seller_category_cnt, season_buyer_cnt,
+       price_cnt)
     SELECT 1,
       (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp),
       (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE s IS NOT NULL),
@@ -278,7 +298,8 @@ function rebuildMaterialized() {
       (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE h IS NOT NULL AND c IS NOT NULL),
       (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE h IS NOT NULL AND s IS NOT NULL),
       (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE sl IS NOT NULL AND c IS NOT NULL),
-      (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE s IS NOT NULL AND bl IS NOT NULL);
+      (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE s IS NOT NULL AND bl IS NOT NULL),
+      (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE pc IS NOT NULL);
     DROP TABLE temp._rebuild_grp;
   `)
 }
@@ -286,7 +307,7 @@ function rebuildMaterialized() {
 function metaFingerprintConsistent() {
   const meta = db
     .prepare(
-      'SELECT cnt, season_cnt, category_cnt, season_category_cnt, bucket_cnt, hour_category_cnt, hour_season_cnt, seller_category_cnt, season_buyer_cnt FROM trade_meta WHERE id = 1'
+      'SELECT cnt, season_cnt, category_cnt, season_category_cnt, bucket_cnt, hour_category_cnt, hour_season_cnt, seller_category_cnt, season_buyer_cnt, price_cnt FROM trade_meta WHERE id = 1'
     )
     .get()
   if (!meta) return false
@@ -307,7 +328,9 @@ function metaFingerprintConsistent() {
     meta.seller_category_cnt ===
       sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_counts WHERE kind = 'seller_category'`) &&
     meta.season_buyer_cnt ===
-      sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_counts WHERE kind = 'season_buyer'`)
+      sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_counts WHERE kind = 'season_buyer'`) &&
+    meta.price_cnt ===
+      sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_counts WHERE kind = 'price'`)
   )
 }
 
@@ -324,6 +347,8 @@ function timestampsClean() {
   const meta = stmtMetaSeekGate.get()
   return !!meta && meta.bad_ts_cnt === 0 && meta.cnt - meta.bucket_cnt - meta.bad_ts_cnt === 0
 }
+
+const streamDb = new Database(dbPath, { readonly: true })
 
 const app = express()
 app.set('trust proxy', 1)
@@ -440,6 +465,36 @@ function fastCount(query) {
     const buyerKey = partyKey(query.buyer)
     if (buyerKey !== null) {
       return stmtCountLookup.get('season_buyer', `${seasonNumber}|${buyerKey}`)?.cnt ?? 0
+    }
+  }
+  const priceKeys = filterKeys.filter(k => (k === 'price' || k === 'minprice' || k === 'maxprice') && query[k])
+  if (priceKeys.length > 0 && priceKeys.length === filterKeys.length) {
+    if (priceKeys.length === 1 && priceKeys[0] === 'price') {
+      const v = Number(query.price)
+      if (Number.isFinite(v)) {
+        const cents = Math.round(v * 100)
+        if (Math.abs(v * 100 - cents) < 1e-6) return stmtCountLookup.get('price', String(cents))?.cnt ?? 0
+      }
+      return undefined
+    }
+    if (!priceKeys.includes('price')) {
+      const loRaw = priceKeys.includes('minprice') ? Number(query.minprice) : null
+      const hiRaw = priceKeys.includes('maxprice') ? Number(query.maxprice) : null
+      if ((loRaw !== null && !Number.isFinite(loRaw)) || (hiRaw !== null && !Number.isFinite(hiRaw))) return undefined
+      const lo = loRaw === null ? null : Math.ceil(loRaw * 100 - 1e-6)
+      const hi = hiRaw === null ? null : Math.floor(hiRaw * 100 + 1e-6)
+      if (lo !== null && hi !== null && hi < lo) return 0
+      const where = [`kind = 'price'`]
+      const binds = []
+      if (lo !== null) {
+        where.push('CAST(key AS INTEGER) >= ?')
+        binds.push(lo)
+      }
+      if (hi !== null) {
+        where.push('CAST(key AS INTEGER) <= ?')
+        binds.push(hi)
+      }
+      return prepareCached(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_counts WHERE ${where.join(' AND ')}`).get(...binds).n
     }
   }
   return undefined
