@@ -8,8 +8,11 @@ output.css
 app.log
 error.log
 data/*.jsonl
+data/
 updates.json
 .venv
 dump.rdb
 *.nix
 venv
+# Host-specific deployment notes, kept locally only
+DEPLOY.md
