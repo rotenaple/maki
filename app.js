@@ -711,13 +711,28 @@ function deepSeekFilteredPage({ limit, offset, kind, key, seasonNumber, asc }) {
 
 const countResultCache = new Map()
 const stmtMetaCnt = db.prepare('SELECT cnt FROM trade_meta WHERE id = 1')
-function cachedCount(sqlQuery) {
+
+// Pin fallback COUNTs to the most selective equality index
+// (cardid > buyer > seller); counting is plan-invariant.
+function pinnedCountSql(sql, query) {
+  const idx = query.cardid
+    ? 'idx_trades_card_timestamp'
+    : query.buyer
+      ? 'idx_trades_buyer_cover'
+      : query.seller
+        ? 'idx_trades_seller'
+        : null
+  return idx ? sql.replace('FROM trades', `FROM trades INDEXED BY ${idx}`) : sql
+}
+
+function cachedCount(sqlQuery, query) {
+  const sql = pinnedCountSql(sqlQuery[2], query)
   const meta = stmtMetaCnt.get()
-  if (!meta) return prepareCached(sqlQuery[2]).get(...sqlQuery[1]).total_count
-  const key = meta.cnt + '|' + sqlQuery[2] + '|' + JSON.stringify(sqlQuery[1])
+  if (!meta) return prepareCached(sql).get(...sqlQuery[1]).total_count
+  const key = meta.cnt + '|' + sql + '|' + JSON.stringify(sqlQuery[1])
   let tot = countResultCache.get(key)
   if (tot === undefined) {
-    tot = prepareCached(sqlQuery[2]).get(...sqlQuery[1]).total_count
+    tot = prepareCached(sql).get(...sqlQuery[1]).total_count
     if (countResultCache.size >= 128) countResultCache.clear()
     countResultCache.set(key, tot)
   }
@@ -839,7 +854,7 @@ app.get('/api/tradestotal', limiter, async (req, res) => {
     if (tot === undefined) {
       tot =
         Object.keys(req.query).filter(key => validParameters.includes(key)).length > 0
-          ? cachedCount(sqlQuery)
+          ? cachedCount(sqlQuery, req.query)
           : newestRecord.records
     }
     if (Array.isArray(tot)) tot = tot[0] ? tot[0].total_count : 0
@@ -938,10 +953,13 @@ app.get('/api/trades', tradesLimiter, async (req, res) => {
     const requestedLimit = req.query.limit !== undefined ? parseInt(req.query.limit, 10) : NaN
     let largeResult = false
     if (!Number.isFinite(requestedLimit) || requestedLimit < 0 || requestedLimit > STREAM_MIN_ROWS) {
-      let matching = tot
-      if (Object.keys(req.query).filter(key => validParameters.includes(key)).length > 0) {
-        const countQuery = parse(req.query, 1000, undefined, 'count')
-        matching = prepareCached(countQuery[2]).get(...countQuery[1]).total_count
+      let matching = fastCount(req.query)
+      if (matching === undefined) {
+        matching = tot
+        if (Object.keys(req.query).filter(key => validParameters.includes(key)).length > 0) {
+          const countQuery = parse(req.query, 1000, undefined, 'count')
+          matching = prepareCached(pinnedCountSql(countQuery[2], req.query)).get(...countQuery[1]).total_count
+        }
       }
       largeResult = typeof matching === 'number' && matching > STREAM_MIN_ROWS
     }
