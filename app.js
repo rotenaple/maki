@@ -42,7 +42,8 @@ const stmts = {
 }
 
 const app = express()
-app.set('trust proxy', 1)
+const trustProxyHops = parseInt(process.env.TRUST_PROXY_HOPS || '1', 10)
+app.set('trust proxy', Number.isFinite(trustProxyHops) ? trustProxyHops : 1)
 
 const limiter = rateLimit({
   windowMs: 30 * 1000,
@@ -361,7 +362,7 @@ const downloadLimiter = rateLimit({
 })
 
 app.get('/api/download/db', downloadLimiter, (req, res, message) => {
-  const filePath = join(__dirname, 'trades.db')
+  const filePath = process.env.TRADES_DB_PATH || join(__dirname, 'trades.db')
   if (message.destroyed) {
     logger.info('User aborted download request for db')
     return
