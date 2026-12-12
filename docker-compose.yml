@@ -22,7 +22,7 @@ services:
       # header) skip the public rate limits. Empty disables the bypass.
       INTERNAL_API_SECRET: "${INTERNAL_API_SECRET:-}"
       DB_CACHE_KB: "${DB_CACHE_KB:-65536}"
-      DB_MMAP_BYTES: "${DB_MMAP_BYTES:-268435456}"
+      DB_MMAP_BYTES: "${DB_MMAP_BYTES:-0}"
       # Sync loop (same container): talks to itself over loopback.
       MAKI_BASE_URL: http://127.0.0.1:3333
       CARDIDS_DB_PATH: /app/data/cardids.db
