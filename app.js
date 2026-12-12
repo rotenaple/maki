@@ -28,6 +28,11 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_trades_category ON trades (category COLLATE NOCASE);
   CREATE INDEX IF NOT EXISTS idx_trades_season ON trades (season);
   CREATE INDEX IF NOT EXISTS idx_trades_price ON trades (price);
+  CREATE INDEX IF NOT EXISTS idx_trades_card_timestamp ON trades (card_id, timestamp);
+  -- No seller cover: seller-side volume is a fraction of buyer-side
+  -- (~3x fewer rows for the reference nation), so the plain seller
+  -- index plus lookups is enough; a cover would cost similar storage.
+  CREATE INDEX IF NOT EXISTS idx_trades_buyer_cover ON trades (buyer COLLATE NOCASE, timestamp DESC, seller, card_id, category, price, season, card_name);
 `)
 
 const stmts = {
