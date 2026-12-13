@@ -48,7 +48,7 @@ export function parse(params, limit, page, method) {
           column === 'card_id'
             ? `${column} = (?)`
             : column === 'season' || column === 'price'
-              ? `+${column} = (?)`
+              ? `${method === 'count' ? '' : '+'}${column} = (?)`
               : `${column} COLLATE NOCASE = (?)`
         )
       }
