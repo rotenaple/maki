@@ -128,7 +128,10 @@ db.exec(`
     hour_season_cnt INTEGER NOT NULL DEFAULT 0,
     seller_category_cnt INTEGER NOT NULL DEFAULT 0,
     season_buyer_cnt INTEGER NOT NULL DEFAULT 0,
-    price_cnt INTEGER NOT NULL DEFAULT 0);
+    price_cnt INTEGER NOT NULL DEFAULT 0,
+    category_price_cnt INTEGER NOT NULL DEFAULT 0,
+    season_price_cnt INTEGER NOT NULL DEFAULT 0,
+    season_category_price_cnt INTEGER NOT NULL DEFAULT 0);
   DROP TRIGGER IF EXISTS trg_trade_counts_season;
   CREATE TRIGGER trg_trade_counts_season AFTER INSERT ON trades
   WHEN typeof(NEW.season) IN ('integer', 'real') AND NEW.season = CAST(NEW.season AS INTEGER)
@@ -215,6 +218,30 @@ db.exec(`
     ON CONFLICT (kind, key) DO UPDATE SET cnt = cnt + 1;
     UPDATE trade_meta SET price_cnt = price_cnt + 1 WHERE id = 1;
   END;
+  DROP TRIGGER IF EXISTS trg_trade_counts_category_price;
+  CREATE TRIGGER trg_trade_counts_category_price AFTER INSERT ON trades
+  WHEN typeof(NEW.price) IN ('integer', 'real') AND ABS(NEW.price) < 1e15 AND typeof(NEW.category) = 'text'
+  BEGIN
+    INSERT INTO trade_counts (kind, key, cnt) VALUES ('category_price', lower(NEW.category) || '|' || CAST(CAST(ROUND(NEW.price * 100) AS INTEGER) AS TEXT), 1)
+    ON CONFLICT (kind, key) DO UPDATE SET cnt = cnt + 1;
+    UPDATE trade_meta SET category_price_cnt = category_price_cnt + 1 WHERE id = 1;
+  END;
+  DROP TRIGGER IF EXISTS trg_trade_counts_season_price;
+  CREATE TRIGGER trg_trade_counts_season_price AFTER INSERT ON trades
+  WHEN typeof(NEW.price) IN ('integer', 'real') AND ABS(NEW.price) < 1e15 AND typeof(NEW.season) IN ('integer', 'real') AND NEW.season = CAST(NEW.season AS INTEGER)
+  BEGIN
+    INSERT INTO trade_counts (kind, key, cnt) VALUES ('season_price', CAST(CAST(NEW.season AS INTEGER) AS TEXT) || '|' || CAST(CAST(ROUND(NEW.price * 100) AS INTEGER) AS TEXT), 1)
+    ON CONFLICT (kind, key) DO UPDATE SET cnt = cnt + 1;
+    UPDATE trade_meta SET season_price_cnt = season_price_cnt + 1 WHERE id = 1;
+  END;
+  DROP TRIGGER IF EXISTS trg_trade_counts_season_category_price;
+  CREATE TRIGGER trg_trade_counts_season_category_price AFTER INSERT ON trades
+  WHEN typeof(NEW.price) IN ('integer', 'real') AND ABS(NEW.price) < 1e15 AND typeof(NEW.season) IN ('integer', 'real') AND NEW.season = CAST(NEW.season AS INTEGER) AND typeof(NEW.category) = 'text'
+  BEGIN
+    INSERT INTO trade_counts (kind, key, cnt) VALUES ('season_category_price', CAST(CAST(NEW.season AS INTEGER) AS TEXT) || '|' || lower(NEW.category) || '|' || CAST(CAST(ROUND(NEW.price * 100) AS INTEGER) AS TEXT), 1)
+    ON CONFLICT (kind, key) DO UPDATE SET cnt = cnt + 1;
+    UPDATE trade_meta SET season_category_price_cnt = season_category_price_cnt + 1 WHERE id = 1;
+  END;
   DROP TRIGGER IF EXISTS trg_trade_meta_bad_price;
 `)
 
@@ -232,6 +259,12 @@ db.exec(`
     db.exec('ALTER TABLE trade_meta ADD COLUMN season_buyer_cnt INTEGER NOT NULL DEFAULT -1')
   if (!metaColumns.has('price_cnt'))
     db.exec('ALTER TABLE trade_meta ADD COLUMN price_cnt INTEGER NOT NULL DEFAULT -1')
+  if (!metaColumns.has('category_price_cnt'))
+    db.exec('ALTER TABLE trade_meta ADD COLUMN category_price_cnt INTEGER NOT NULL DEFAULT -1')
+  if (!metaColumns.has('season_price_cnt'))
+    db.exec('ALTER TABLE trade_meta ADD COLUMN season_price_cnt INTEGER NOT NULL DEFAULT -1')
+  if (!metaColumns.has('season_category_price_cnt'))
+    db.exec('ALTER TABLE trade_meta ADD COLUMN season_category_price_cnt INTEGER NOT NULL DEFAULT -1')
 }
 
 function rebuildMaterialized() {
@@ -284,10 +317,19 @@ function rebuildMaterialized() {
     INSERT INTO trade_counts (kind, key, cnt)
       SELECT 'price', pc, SUM(cnt) FROM _rebuild_grp
       WHERE pc IS NOT NULL GROUP BY pc;
+    INSERT INTO trade_counts (kind, key, cnt)
+      SELECT 'category_price', c || '|' || pc, SUM(cnt) FROM _rebuild_grp
+      WHERE c IS NOT NULL AND pc IS NOT NULL GROUP BY c, pc;
+    INSERT INTO trade_counts (kind, key, cnt)
+      SELECT 'season_price', CAST(s AS TEXT) || '|' || pc, SUM(cnt) FROM _rebuild_grp
+      WHERE s IS NOT NULL AND pc IS NOT NULL GROUP BY s, pc;
+    INSERT INTO trade_counts (kind, key, cnt)
+      SELECT 'season_category_price', CAST(s AS TEXT) || '|' || c || '|' || pc, SUM(cnt) FROM _rebuild_grp
+      WHERE s IS NOT NULL AND c IS NOT NULL AND pc IS NOT NULL GROUP BY s, c, pc;
     INSERT OR REPLACE INTO trade_meta
       (id, cnt, season_cnt, category_cnt, season_category_cnt, bucket_cnt, bad_ts_cnt,
        hour_category_cnt, hour_season_cnt, seller_category_cnt, season_buyer_cnt,
-       price_cnt)
+       price_cnt, category_price_cnt, season_price_cnt, season_category_price_cnt)
     SELECT 1,
       (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp),
       (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE s IS NOT NULL),
@@ -299,7 +341,10 @@ function rebuildMaterialized() {
       (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE h IS NOT NULL AND s IS NOT NULL),
       (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE sl IS NOT NULL AND c IS NOT NULL),
       (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE s IS NOT NULL AND bl IS NOT NULL),
-      (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE pc IS NOT NULL);
+      (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE pc IS NOT NULL),
+      (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE c IS NOT NULL AND pc IS NOT NULL),
+      (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE s IS NOT NULL AND pc IS NOT NULL),
+      (SELECT COALESCE(SUM(cnt), 0) FROM _rebuild_grp WHERE s IS NOT NULL AND c IS NOT NULL AND pc IS NOT NULL);
     DROP TABLE temp._rebuild_grp;
   `)
 }
@@ -307,7 +352,7 @@ function rebuildMaterialized() {
 function metaFingerprintConsistent() {
   const meta = db
     .prepare(
-      'SELECT cnt, season_cnt, category_cnt, season_category_cnt, bucket_cnt, hour_category_cnt, hour_season_cnt, seller_category_cnt, season_buyer_cnt, price_cnt FROM trade_meta WHERE id = 1'
+      'SELECT cnt, season_cnt, category_cnt, season_category_cnt, bucket_cnt, hour_category_cnt, hour_season_cnt, seller_category_cnt, season_buyer_cnt, price_cnt, category_price_cnt, season_price_cnt, season_category_price_cnt FROM trade_meta WHERE id = 1'
     )
     .get()
   if (!meta) return false
@@ -330,7 +375,13 @@ function metaFingerprintConsistent() {
     meta.season_buyer_cnt ===
       sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_counts WHERE kind = 'season_buyer'`) &&
     meta.price_cnt ===
-      sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_counts WHERE kind = 'price'`)
+      sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_counts WHERE kind = 'price'`) &&
+    meta.category_price_cnt ===
+      sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_counts WHERE kind = 'category_price'`) &&
+    meta.season_price_cnt ===
+      sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_counts WHERE kind = 'season_price'`) &&
+    meta.season_category_price_cnt ===
+      sum(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_counts WHERE kind = 'season_category_price'`)
   )
 }
 
@@ -495,6 +546,56 @@ function fastCount(query) {
         binds.push(hi)
       }
       return prepareCached(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_counts WHERE ${where.join(' AND ')}`).get(...binds).n
+    }
+  }
+  if (priceKeys.length > 0) {
+    const otherKeys = filterKeys.filter(k => !priceKeys.includes(k))
+    const hasCategory = otherKeys.includes('category')
+    const hasSeason = otherKeys.includes('season')
+    if (
+      otherKeys.length >= 1 &&
+      otherKeys.length <= 2 &&
+      otherKeys.every(k => k === 'category' || k === 'season') &&
+      (!hasCategory || (typeof query.category === 'string' && categoryCode)) &&
+      (!hasSeason ||
+        (seasonOk &&
+          Number.isSafeInteger(seasonNumber) &&
+          typeof query.season === 'string' &&
+          query.season !== ''))
+    ) {
+      const kind =
+        hasCategory && hasSeason ? 'season_category_price' : hasCategory ? 'category_price' : 'season_price'
+      const prefix = hasSeason
+        ? hasCategory
+          ? `${seasonNumber}|${categoryCode}|`
+          : `${seasonNumber}|`
+        : `${categoryCode}|`
+      if (priceKeys.length === 1 && priceKeys[0] === 'price') {
+        const v = Number(query.price)
+        if (Number.isFinite(v)) {
+          const cents = Math.round(v * 100)
+          if (Math.abs(v * 100 - cents) < 1e-6) return stmtCountLookup.get(kind, `${prefix}${cents}`)?.cnt ?? 0
+        }
+      } else if (!priceKeys.includes('price')) {
+        const loRaw = priceKeys.includes('minprice') ? Number(query.minprice) : null
+        const hiRaw = priceKeys.includes('maxprice') ? Number(query.maxprice) : null
+        if ((loRaw === null || Number.isFinite(loRaw)) && (hiRaw === null || Number.isFinite(hiRaw))) {
+          const lo = loRaw === null ? null : Math.ceil(loRaw * 100 - 1e-6)
+          const hi = hiRaw === null ? null : Math.floor(hiRaw * 100 + 1e-6)
+          if (lo !== null && hi !== null && hi < lo) return 0
+          const where = [`kind = ?`, `key >= ?`, `key < ?`]
+          const binds = [kind, prefix, prefix + '\x7f']
+          if (lo !== null) {
+            where.push('CAST(substr(key, ? + 1) AS INTEGER) >= ?')
+            binds.push(prefix.length, lo)
+          }
+          if (hi !== null) {
+            where.push('CAST(substr(key, ? + 1) AS INTEGER) <= ?')
+            binds.push(prefix.length, hi)
+          }
+          return prepareCached(`SELECT COALESCE(SUM(cnt), 0) AS n FROM trade_counts WHERE ${where.join(' AND ')}`).get(...binds).n
+        }
+      }
     }
   }
   return undefined
