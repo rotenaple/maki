@@ -25,6 +25,7 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS idx_trades_seller ON trades (seller COLLATE NOCASE, timestamp);
   CREATE INDEX IF NOT EXISTS idx_trades_timestamp ON trades (timestamp);
   CREATE INDEX IF NOT EXISTS idx_trades_card_id ON trades (card_id);
+  CREATE INDEX IF NOT EXISTS idx_trades_card_timestamp ON trades (card_id, timestamp);
   CREATE INDEX IF NOT EXISTS idx_trades_category ON trades (category COLLATE NOCASE);
   CREATE INDEX IF NOT EXISTS idx_trades_season ON trades (season);
   CREATE INDEX IF NOT EXISTS idx_trades_price ON trades (price);
@@ -77,6 +78,33 @@ const validParameters = [
   'sincetime',
 ]
 
+// Pin COUNTs to the most selective equality index present
+// (cardid > price > buyer > seller > category > season): without this
+// the planner can walk a timestamp/season/category index over millions
+// of rows to count one card's trades, and unsteering season in parse.js
+// alone lets it pick the season index for season+category/season+price
+// counts. 'common' is the majority category, so it is not pinned to:
+// season (or the planner's choice) is smaller. Counting is
+// plan-invariant, so pinning cannot change results.
+function pinnedCountSql(sql, query) {
+  const category = typeof query.category === 'string' ? query.category.toLowerCase().replaceAll(' ', '-') : null
+  const pinnableCategory = ['uncommon', 'rare', 'ultra-rare', 'epic', 'legendary'].includes(category)
+  const idx = query.cardid
+    ? 'idx_trades_card_timestamp'
+    : query.price
+      ? 'idx_trades_price'
+      : query.buyer
+        ? 'idx_trades_buyer'
+        : query.seller
+          ? 'idx_trades_seller'
+          : pinnableCategory
+            ? 'idx_trades_category'
+            : query.season
+              ? 'idx_trades_season'
+              : null
+  return idx ? sql.replace('FROM trades', `FROM trades INDEXED BY ${idx}`) : sql
+}
+
 app.get('/api/tradestotal', limiter, async (req, res) => {
   try {
     const origin = req.headers['x-origin']
@@ -93,7 +121,7 @@ app.get('/api/tradestotal', limiter, async (req, res) => {
     const newestRecord = stmts.newestRecord.get()
     let tot =
       Object.keys(req.query).filter(key => validParameters.includes(key)).length > 0
-        ? db.prepare(sqlQuery[2]).get(...sqlQuery[1]).total_count
+        ? db.prepare(pinnedCountSql(sqlQuery[2], req.query)).get(...sqlQuery[1]).total_count
         : newestRecord.records
     if (Array.isArray(tot)) tot = tot[0] ? tot[0].total_count : 0
     logger.info(
